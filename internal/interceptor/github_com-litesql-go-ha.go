@@ -104,6 +104,7 @@ func init() {
 		"UnverifiedStatement":              reflect.ValueOf(ha.UnverifiedStatement),
 		"WithAsyncPublisher":               reflect.ValueOf(ha.WithAsyncPublisher),
 		"WithAutoStart":                    reflect.ValueOf(ha.WithAutoStart),
+		"WithBackupFn":                     reflect.ValueOf(ha.WithBackupFn),
 		"WithCDCPublisher":                 reflect.ValueOf(ha.WithCDCPublisher),
 		"WithChangeSetInterceptor":         reflect.ValueOf(ha.WithChangeSetInterceptor),
 		"WithClusterSize":                  reflect.ValueOf(ha.WithClusterSize),
