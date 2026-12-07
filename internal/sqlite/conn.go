@@ -11,7 +11,6 @@ import (
 
 	"github.com/litesql/go-ha"
 	sqliteha "github.com/litesql/go-sqlite-ha"
-	_ "github.com/litesql/sqlite-multiwriter/ccgo"
 )
 
 func Backup(ctx context.Context, db *sql.DB, w io.Writer) error {
