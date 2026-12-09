@@ -3,8 +3,178 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"fmt"
+	"sync"
 	"testing"
 )
+
+type transactionRetryDriver struct {
+	mu        sync.Mutex
+	begins    int
+	execs     int
+	commits   int
+	rollbacks int
+	failOnce  bool
+}
+
+type transactionRetryConnector struct {
+	state *transactionRetryDriver
+}
+
+type transactionRetryConn struct {
+	state *transactionRetryDriver
+}
+
+type transactionRetryTx struct {
+	state *transactionRetryDriver
+}
+
+func registerTransactionRetryDB(t *testing.T, db *sql.DB, multiwriter bool) {
+	t.Helper()
+	const id = "transaction-retry-test.db"
+
+	muDBs.Lock()
+	if _, exists := dbs[id]; exists {
+		muDBs.Unlock()
+		t.Fatal("transaction retry test database is already registered")
+	}
+	dbs[id] = &connectorDB{db: db, multiwriter: multiwriter}
+	muDBs.Unlock()
+
+	t.Cleanup(func() {
+		muDBs.Lock()
+		delete(dbs, id)
+		muDBs.Unlock()
+	})
+}
+
+func (d transactionRetryConnector) Connect(context.Context) (driver.Conn, error) {
+	return transactionRetryConn{state: d.state}, nil
+}
+
+func (transactionRetryConnector) Driver() driver.Driver {
+	return transactionRetryDriver{}
+}
+
+func (d transactionRetryDriver) Open(string) (driver.Conn, error) {
+	return nil, errors.New("unexpected Open call")
+}
+
+func (c transactionRetryConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("unexpected Prepare call")
+}
+
+func (transactionRetryConn) Close() error {
+	return nil
+}
+
+func (c transactionRetryConn) Begin() (driver.Tx, error) {
+	return c.begin()
+}
+
+func (c transactionRetryConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return c.begin()
+}
+
+func (c transactionRetryConn) begin() (driver.Tx, error) {
+	c.state.mu.Lock()
+	c.state.begins++
+	c.state.mu.Unlock()
+	return transactionRetryTx{state: c.state}, nil
+}
+
+func (c transactionRetryConn) ExecContext(context.Context, string, []driver.NamedValue) (driver.Result, error) {
+	c.state.mu.Lock()
+	defer c.state.mu.Unlock()
+	c.state.execs++
+	if c.state.failOnce {
+		c.state.failOnce = false
+		return nil, errors.New("database is locked")
+	}
+	return driver.RowsAffected(1), nil
+}
+
+func (tx transactionRetryTx) Commit() error {
+	tx.state.mu.Lock()
+	defer tx.state.mu.Unlock()
+	tx.state.commits++
+	return nil
+}
+
+func (tx transactionRetryTx) Rollback() error {
+	tx.state.mu.Lock()
+	defer tx.state.mu.Unlock()
+	tx.state.rollbacks++
+	return nil
+}
+
+func TestTransactionRetriesBusyForMultiwriter(t *testing.T) {
+	state := &transactionRetryDriver{failOnce: true}
+	db := sql.OpenDB(transactionRetryConnector{state: state})
+	defer db.Close()
+	registerTransactionRetryDB(t, db, true)
+
+	responses, err := Transaction(context.Background(), db, []Request{
+		{Sql: "INSERT INTO items (id) VALUES (1)"},
+	})
+	if err != nil {
+		t.Fatalf("transaction should succeed after retry: %v", err)
+	}
+	if len(responses) != 1 {
+		t.Fatalf("expected one response, got %d", len(responses))
+	}
+	if state.begins != 2 || state.execs != 2 || state.commits != 1 || state.rollbacks != 1 {
+		t.Fatalf("unexpected transaction attempts: begins=%d execs=%d commits=%d rollbacks=%d",
+			state.begins, state.execs, state.commits, state.rollbacks)
+	}
+}
+
+func TestTransactionDoesNotRetryBusyWithoutMultiwriter(t *testing.T) {
+	state := &transactionRetryDriver{failOnce: true}
+	db := sql.OpenDB(transactionRetryConnector{state: state})
+	defer db.Close()
+	registerTransactionRetryDB(t, db, false)
+
+	_, err := Transaction(context.Background(), db, []Request{
+		{Sql: "INSERT INTO items (id) VALUES (1)"},
+	})
+	if err == nil || err.Error() != "database is locked" {
+		t.Fatalf("expected the original busy error, got %v", err)
+	}
+	if state.begins != 1 || state.execs != 1 || state.commits != 0 || state.rollbacks != 1 {
+		t.Fatalf("unexpected transaction attempts: begins=%d execs=%d commits=%d rollbacks=%d",
+			state.begins, state.execs, state.commits, state.rollbacks)
+	}
+}
+
+func TestSQLiteBusyDetectionAndMultiwriterDSN(t *testing.T) {
+	for _, err := range []error{
+		errors.New("SQLITE_BUSY"),
+		errors.New("database is locked"),
+		fmt.Errorf("wrapped error: %w", errors.New("database is locked")),
+	} {
+		if !isSQLiteBusyError(err) {
+			t.Errorf("expected busy error %q to be detected", err)
+		}
+	}
+	if isSQLiteBusyError(errors.New("constraint failed")) {
+		t.Fatal("constraint error should not be retried")
+	}
+
+	for _, dsn := range []string{
+		"file:/tmp/db.sqlite?vfs=multiwriter",
+		"file:/tmp/db.sqlite?mode=rwc&vfs=multiwriter",
+	} {
+		if !isMultiwriterDSN(dsn) {
+			t.Errorf("expected multiwriter DSN %q to be detected", dsn)
+		}
+	}
+	if isMultiwriterDSN("file:/tmp/db.sqlite?vfs=wal") {
+		t.Fatal("non-multiwriter DSN should not be detected")
+	}
+}
 
 func TestBuildCreateDSN(t *testing.T) {
 	cfg := LoadConfig{
@@ -375,6 +545,3 @@ func TestMysqlPositionTrackerReplicaPositionErrorHandling(t *testing.T) {
 		t.Fatalf("want pos 42, got %d", pos)
 	}
 }
-
-
-

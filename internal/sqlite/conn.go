@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"io"
 
@@ -29,4 +30,12 @@ func deserializerConn(conn driver.Conn) (deserializer, error) {
 		return nil, fmt.Errorf("not a sqlite3 connection")
 	}
 
+}
+
+func sqliteBusyErrorCode(err error) bool {
+	var sqliteErr interface{ Code() int }
+	if !errors.As(err, &sqliteErr) {
+		return false
+	}
+	return sqliteErr.Code()&0xff == 5
 }

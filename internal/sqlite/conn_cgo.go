@@ -6,10 +6,12 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"io"
 
 	"github.com/litesql/go-ha"
+	"github.com/litesql/go-sqlite3"
 	sqlite3ha "github.com/litesql/go-sqlite3-ha"
 )
 
@@ -31,4 +33,18 @@ func deserializerConn(conn driver.Conn) (deserializer, error) {
 		return nil, fmt.Errorf("not a sqlite3 connection")
 	}
 
+}
+
+func sqliteBusyErrorCode(err error) bool {
+	var sqliteErr sqlite3.Error
+	if errors.As(err, &sqliteErr) {
+		return int(sqliteErr.Code)&0xff == int(sqlite3.ErrBusy) ||
+			int(sqliteErr.ExtendedCode)&0xff == int(sqlite3.ErrBusy)
+	}
+	var sqliteErrPtr *sqlite3.Error
+	if errors.As(err, &sqliteErrPtr) {
+		return sqliteErrPtr != nil && (int(sqliteErrPtr.Code)&0xff == int(sqlite3.ErrBusy) ||
+			int(sqliteErrPtr.ExtendedCode)&0xff == int(sqlite3.ErrBusy))
+	}
+	return false
 }

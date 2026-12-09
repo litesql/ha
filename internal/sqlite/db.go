@@ -31,10 +31,11 @@ import (
 )
 
 type connectorDB struct {
-	db        *sql.DB
-	connector *ha.Connector
-	proxiedDB *sql.DB
-	memDB     bool
+	db          *sql.DB
+	connector   *ha.Connector
+	proxiedDB   *sql.DB
+	memDB       bool
+	multiwriter bool
 }
 
 type stoppableSubscription interface {
@@ -368,10 +369,11 @@ func Load(ctx context.Context, dsn string, cfg LoadConfig) error {
 	}
 
 	connDB := &connectorDB{
-		db:        db,
-		connector: connector,
-		proxiedDB: proxiedDB,
-		memDB:     cfg.MemDB,
+		db:          db,
+		connector:   connector,
+		proxiedDB:   proxiedDB,
+		memDB:       cfg.MemDB,
+		multiwriter: isMultiwriterDSN(dsn),
 	}
 	dbs[id] = connDB
 	if defaultDB {
@@ -489,6 +491,51 @@ func Connector(id string) (*ha.Connector, error) {
 }
 
 func Transaction(ctx context.Context, db *sql.DB, queries []Request) ([]*Response, error) {
+	muDBs.RLock()
+	multiwriter := false
+	for _, connDB := range dbs {
+		if connDB != nil && connDB.db == db {
+			multiwriter = connDB.multiwriter
+			break
+		}
+	}
+	muDBs.RUnlock()
+
+	return runTransactionWithRetry(ctx, db, queries, multiwriter)
+}
+
+func runTransactionWithRetry(ctx context.Context, db *sql.DB, queries []Request, multiwriter bool) ([]*Response, error) {
+	const maxBusyRetries = 100
+	var retries int
+	for {
+		responses, err := runTransaction(ctx, db, queries)
+		if err == nil {
+			return responses, nil
+		}
+		if !multiwriter || !isSQLiteBusyError(err) || retries >= maxBusyRetries {
+			return nil, err
+		}
+
+		delay := 10 * time.Millisecond
+		for range retries {
+			delay *= 2
+			if delay >= 100*time.Millisecond {
+				delay = 100 * time.Millisecond
+				break
+			}
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+		retries++
+	}
+}
+
+func runTransaction(ctx context.Context, db *sql.DB, queries []Request) ([]*Response, error) {
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{
 		Isolation: sql.LevelReadCommitted,
 		ReadOnly:  false,
@@ -510,6 +557,22 @@ func Transaction(ctx context.Context, db *sql.DB, queries []Request) ([]*Respons
 		return nil, err
 	}
 	return list, nil
+}
+
+func isMultiwriterDSN(dsn string) bool {
+	u, err := url.Parse(dsn)
+	return err == nil && u.Query().Get("vfs") == "multiwriter"
+}
+
+func isSQLiteBusyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if sqliteBusyErrorCode(err) {
+		return true
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "sqlite_busy") || strings.Contains(message, "database is locked")
 }
 
 func Drop(ctx context.Context, id string) (string, error) {
