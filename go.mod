@@ -14,6 +14,7 @@ require (
 	github.com/litesql/debezium-sink v0.0.3
 	github.com/litesql/go-ha v0.18.4
 	github.com/litesql/go-sqlite-ha v0.18.1
+	github.com/litesql/go-sqlite3 v1.14.54
 	github.com/litesql/go-sqlite3-ha v0.18.0
 	github.com/litesql/mysql v0.0.4
 	github.com/litesql/postgresql v0.1.5
@@ -78,7 +79,6 @@ require (
 	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
 	github.com/jackc/puddle/v2 v2.2.3 // indirect
 	github.com/klauspost/compress v1.20.5 // indirect
-	github.com/litesql/go-sqlite3 v1.14.54 // indirect
 	github.com/lucasb-eyer/go-colorful v1.3.0 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/mattn/go-localereader v0.0.1 // indirect
