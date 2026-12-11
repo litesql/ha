@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	connectrpc.com/connect/v2 v2.2.0
-	connectrpc.com/otelconnect v0.12.0
+	connectrpc.com/otelconnect v0.12.1
 	github.com/charmbracelet/lipgloss v1.1.1
 	github.com/go-mysql-org/go-mysql v1.17.0
 	github.com/jackc/pglogrepl v0.0.0-20261204222550-53adf47f3b05
