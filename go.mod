@@ -14,8 +14,8 @@ require (
 	github.com/litesql/debezium-sink v0.0.3
 	github.com/litesql/go-ha v0.18.4
 	github.com/litesql/go-sqlite-ha v0.18.1
-	github.com/litesql/go-sqlite3 v1.14.54
-	github.com/litesql/go-sqlite3-ha v0.18.0
+	github.com/litesql/go-sqlite3-hctree v0.0.1
+	github.com/litesql/go-sqlite3-hctree-ha v0.0.1
 	github.com/litesql/mysql v0.0.4
 	github.com/litesql/postgresql v0.1.5
 	github.com/litesql/sqlite-multiwriter v0.7.3

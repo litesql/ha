@@ -561,7 +561,7 @@ func runTransaction(ctx context.Context, db *sql.DB, queries []Request) ([]*Resp
 
 func isMultiwriterDSN(dsn string) bool {
 	u, err := url.Parse(dsn)
-	return err == nil && u.Query().Get("vfs") == "multiwriter"
+	return err == nil && (u.Query().Get("vfs") == "multiwriter" || u.Query().Get("hctree") == "1")
 }
 
 func isSQLiteBusyError(err error) bool {

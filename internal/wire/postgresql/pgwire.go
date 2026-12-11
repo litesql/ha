@@ -206,6 +206,8 @@ func parseFn(createDatabaseOptions sqlite.LoadConfig) wire.ParseFn {
 				}
 				os.Remove(dbfile + "-shm")
 				os.Remove(dbfile + "-wal")
+				os.Remove(dbfile + "-pagemap")
+				os.Remove(dbfile + "-log-*")
 			}
 			return wire.Prepared(wire.NewStatement(func(ctx context.Context, writer wire.DataWriter, parameters []wire.Parameter) error {
 				return writer.Complete("OK")

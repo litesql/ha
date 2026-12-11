@@ -195,6 +195,8 @@ func (h *Handler) HandleQuery(query string) (*mysql.Result, error) {
 			}
 			os.Remove(dbfile + "-shm")
 			os.Remove(dbfile + "-wal")
+			os.Remove(dbfile + "-pagemap")
+			os.Remove(dbfile + "-log-*")
 		}
 		return mysql.NewResult(nil), nil
 	}

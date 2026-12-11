@@ -118,6 +118,8 @@ func DropDatabaseHandler() http.HandlerFunc {
 			}
 			os.Remove(dbfile + "-shm")
 			os.Remove(dbfile + "-wal")
+			os.Remove(dbfile + "-pagemap")
+			os.Remove(dbfile + "-log-*")
 		}
 	}
 }

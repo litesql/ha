@@ -11,8 +11,8 @@ import (
 	"io"
 
 	"github.com/litesql/go-ha"
-	"github.com/litesql/go-sqlite3"
-	sqlite3ha "github.com/litesql/go-sqlite3-ha"
+	"github.com/litesql/go-sqlite3-hctree"
+	sqlite3ha "github.com/litesql/go-sqlite3-hctree-ha"
 )
 
 func Backup(ctx context.Context, db *sql.DB, w io.Writer) error {
