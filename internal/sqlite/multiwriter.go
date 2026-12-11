@@ -3,5 +3,5 @@
 package sqlite
 
 import (
-	_ "github.com/litesql/sqlite-multiwriter/ccgo"
+	_ "github.com/litesql/sqlite-hctree-multiwriter/ccgo"
 )
