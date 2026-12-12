@@ -12,10 +12,10 @@ require (
 	github.com/jeroenrinzema/psql-wire v0.20.0
 	github.com/knz/bubbline v0.0.0-20251201090646-433e881e9884
 	github.com/litesql/debezium-sink v0.0.3
-	github.com/litesql/go-ha v0.18.4
-	github.com/litesql/go-sqlite-hctree-ha v0.0.1
+	github.com/litesql/go-ha v0.18.5
+	github.com/litesql/go-sqlite-hctree-ha v0.0.2
 	github.com/litesql/go-sqlite3-hctree v0.0.1
-	github.com/litesql/go-sqlite3-hctree-ha v0.0.1
+	github.com/litesql/go-sqlite3-hctree-ha v0.0.2
 	github.com/litesql/mysql v0.0.4
 	github.com/litesql/postgresql v0.1.5
 	github.com/litesql/sqlite-hctree-multiwriter v0.7.5
@@ -79,7 +79,7 @@ require (
 	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
 	github.com/jackc/puddle/v2 v2.2.3 // indirect
 	github.com/klauspost/compress v1.20.5 // indirect
-	github.com/litesql/sqlite v0.0.2 // indirect
+	github.com/litesql/sqlite v0.0.3 // indirect
 	github.com/lucasb-eyer/go-colorful v1.3.0 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/mattn/go-localereader v0.0.1 // indirect
@@ -130,7 +130,7 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261208174415-ec42e8b014cb // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1 // indirect
-	modernc.org/libc v1.83.1 // indirect
+	modernc.org/libc v1.83.2 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.13.2 // indirect
 )
