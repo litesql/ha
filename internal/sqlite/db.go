@@ -429,25 +429,6 @@ func Load(ctx context.Context, dsn string, cfg LoadConfig) error {
 		dbs[""] = connDB
 	}
 	loaded = true
-	entries, err := os.ReadDir(filepath.Dir(dbfile))
-	if err == nil {
-		base := filepath.Base(dbfile)
-		shardPrefix := base + "-"
-		for _, entry := range entries {
-			if entry.IsDir() {
-				continue
-			}
-			name := entry.Name()
-			if !strings.HasPrefix(name, shardPrefix) {
-				continue
-			}
-			// HC-Tree multi-file shards (PRAGMA hct_ndbfile = N) are named <dbfile>-1 .. <dbfile>-127.
-			suffix := name[len(shardPrefix):]
-			if shardNum, convErr := strconv.Atoi(suffix); convErr == nil && shardNum >= 1 {
-				_ = os.Remove(filepath.Join(filepath.Dir(dbfile), name))
-			}
-		}
-	}
 	return nil
 }
 
@@ -818,12 +799,25 @@ func RemoveDatabaseFiles(dbfile string) error {
 			}
 			// HC-Tree multi-file shards (PRAGMA hct_ndbfile = N) are named <dbfile>-1 .. <dbfile>-127.
 			suffix := name[len(shardPrefix):]
-			if shardNum, convErr := strconv.Atoi(suffix); convErr == nil && shardNum >= 1 {
+			if isHCTreeShardSuffix(suffix) {
 				_ = os.Remove(filepath.Join(filepath.Dir(dbfile), name))
 			}
 		}
 	}
 	return nil
+}
+
+func isHCTreeShardSuffix(suffix string) bool {
+	if len(suffix) == 0 || suffix[0] < '1' || suffix[0] > '9' {
+		return false
+	}
+	for i := 1; i < len(suffix); i++ {
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return false
+		}
+	}
+	shardNum, err := strconv.Atoi(suffix)
+	return err == nil && shardNum >= 1
 }
 
 func Shutdown() {
@@ -1245,25 +1239,6 @@ func applyProxiedChange(ctx context.Context, tx *sql.Tx, change proxiedChange) e
 	}
 	if err != nil {
 		return fmt.Errorf("apply change: %s: %w", query, err)
-	}
-	entries, err := os.ReadDir(filepath.Dir(dbfile))
-	if err == nil {
-		base := filepath.Base(dbfile)
-		shardPrefix := base + "-"
-		for _, entry := range entries {
-			if entry.IsDir() {
-				continue
-			}
-			name := entry.Name()
-			if !strings.HasPrefix(name, shardPrefix) {
-				continue
-			}
-			// HC-Tree multi-file shards (PRAGMA hct_ndbfile = N) are named <dbfile>-1 .. <dbfile>-127.
-			suffix := name[len(shardPrefix):]
-			if shardNum, convErr := strconv.Atoi(suffix); convErr == nil && shardNum >= 1 {
-				_ = os.Remove(filepath.Join(filepath.Dir(dbfile), name))
-			}
-		}
 	}
 	return nil
 }
