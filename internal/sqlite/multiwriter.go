@@ -1,4 +1,4 @@
-//go:build !cgo && linux && amd64
+//go:build !cgo && (linux || windows) && amd64
 
 package sqlite
 

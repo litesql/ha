@@ -8,7 +8,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -34,14 +33,9 @@ func writeDBError(w http.ResponseWriter, msg string, err error) {
 }
 
 func ReadyHandler(w http.ResponseWriter, r *http.Request) {
-	db, err := sqlite.DB("")
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusServiceUnavailable)
-		return
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	if err := db.QueryRowContext(ctx, "SELECT 1").Scan(new(int)); err != nil {
+	if err := sqlite.CheckReady(ctx); err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
@@ -56,7 +50,7 @@ func DatabasesHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func CreateDatabaseHandler(createDatabaseDir string, memDB bool, defaultDSNOpts string, fromLatestSnapshot bool, deliverPolicy string, maxConns int, proxiedConfig sqlite.ProxiedDBConfig, opts ...ha.Option) http.HandlerFunc {
+func CreateDatabaseHandler(baseCfg sqlite.LoadConfig) http.HandlerFunc {
 	type request struct {
 		DSN string `json:"dsn"`
 	}
@@ -72,28 +66,18 @@ func CreateDatabaseHandler(createDatabaseDir string, memDB bool, defaultDSNOpts 
 			http.Error(w, "DSN is required", http.StatusBadRequest)
 			return
 		}
-		if !memDB && createDatabaseDir == "" {
+		if !baseCfg.MemDB && baseCfg.Dir == "" {
 			http.Error(w, "create database is disabled, inform flag --create-db-dir at startup", http.StatusInternalServerError)
 			return
 		}
 
-		cfg := sqlite.LoadConfig{
-			Dir:                createDatabaseDir,
-			MemDB:              memDB,
-			DefaultDSNParams:   defaultDSNOpts,
-			FromLatestSnapshot: fromLatestSnapshot,
-			DeliverPolicy:      deliverPolicy,
-			MaxConns:           maxConns,
-			ProxiedDBConfig:    proxiedConfig,
-			Options:            opts,
-		}
-		dsn, err := sqlite.BuildCreateDSN(req.DSN, cfg)
+		dsn, err := sqlite.BuildCreateDSN(req.DSN, baseCfg)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 
-		err = sqlite.Load(r.Context(), dsn, cfg)
+		err = sqlite.Load(r.Context(), dsn, baseCfg)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -111,15 +95,10 @@ func DropDatabaseHandler() http.HandlerFunc {
 			return
 		}
 		if dbfile != "" {
-			err = os.Remove(dbfile)
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
+			if err := sqlite.RemoveDatabaseFiles(dbfile); err != nil {
 				http.Error(w, fmt.Sprintf("failed to remove database file: %v", err), http.StatusInternalServerError)
 				return
 			}
-			os.Remove(dbfile + "-shm")
-			os.Remove(dbfile + "-wal")
-			os.Remove(dbfile + "-pagemap")
-			os.Remove(dbfile + "-log-*")
 		}
 	}
 }
@@ -301,8 +280,8 @@ func DownloadHandler(w http.ResponseWriter, r *http.Request) {
 		writeDBError(w, "", err)
 		return
 	}
-	filename := fmt.Sprintf("%s_ha.db", time.Now().UTC().Format(time.DateTime))
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%s", filename))
+	filename := fmt.Sprintf("%s_ha.db", time.Now().UTC().Format("2006-01-02T15-04-05Z"))
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
 	w.Header().Set("Content-Type", "application/octet-stream")
 	err = sqlite.Backup(r.Context(), db, w)
 	if err != nil {
@@ -344,9 +323,9 @@ func DownloadSnapshotHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer reader.Close()
-	filename := fmt.Sprintf("%s_ha_snapshot_%d.db", time.Now().UTC().Format(time.DateTime), sequence)
+	filename := fmt.Sprintf("%s_ha_snapshot_%d.db", time.Now().UTC().Format("2006-01-02T15-04-05Z"), sequence)
 	w.Header().Set("X-Sequence", fmt.Sprint(sequence))
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%s", filename))
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
 	w.Header().Set("Content-Type", "application/octet-stream")
 	_, err = io.Copy(w, reader)
 	if err != nil {

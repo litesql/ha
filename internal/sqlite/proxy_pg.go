@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -26,12 +27,19 @@ func (t *pgPositionTracker) ReplicaPosition(ctx context.Context) (uint64, error)
 	if t.replicaDB == nil {
 		return 0, nil
 	}
-	var position pglogrepl.LSN
-	err := t.replicaDB.QueryRowContext(ha.ContextLocalDB(ctx, true), "SELECT position FROM ha_proxied_tracker LIMIT 1").Scan(&position)
+	var positionStr string
+	err := t.replicaDB.QueryRowContext(ha.ContextLocalDB(ctx, true), "SELECT position FROM ha_proxied_tracker WHERE rowid = 1").Scan(&positionStr)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	lsn, err := pglogrepl.ParseLSN(positionStr)
 	if err != nil {
 		return 0, err
 	}
-	return uint64(position), nil
+	return uint64(lsn), nil
 }
 
 func (t *pgPositionTracker) SourcePosition(ctx context.Context) (uint64, error) {

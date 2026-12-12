@@ -338,4 +338,37 @@ func TestUnsetDatabaseAndPreparedStmtInTransaction(t *testing.T) {
 	if _, err := h.HandleQuery("DROP DATABASE `temp_app`;"); err != nil {
 		t.Fatalf("DROP DATABASE `temp_app`; failed: %v", err)
 	}
+
+	// SET DATABASE TO should switch database instead of being ignored as generic SET
+	if _, err := h.HandleQuery("SET DATABASE TO mysql_other;"); err != nil {
+		t.Fatalf("SET DATABASE TO mysql_other; failed: %v", err)
+	}
+	if h.db == defaultDB {
+		t.Fatal("expected SET DATABASE TO mysql_other to switch h.db")
+	}
+	_, _ = h.HandleQuery("UNSET DATABASE;")
+
+	// String literal containing '--' and '/* */' must not be corrupted
+	if _, err := h.HandleQuery("INSERT INTO items (id, name) VALUES (42, 'keep -- and /* literal */')"); err != nil {
+		t.Fatalf("INSERT with comment tokens in string literal failed: %v", err)
+	}
+	var gotLiteral string
+	if err := defaultDB.QueryRowContext(ctx, "SELECT name FROM items WHERE id = 42").Scan(&gotLiteral); err != nil {
+		t.Fatalf("query literal failed: %v", err)
+	}
+	if gotLiteral != "keep -- and /* literal */" {
+		t.Fatalf("want literal preserved, got %q", gotLiteral)
+	}
+
+	// Unclosed prepared statements must be cleaned up by Handler.Close()
+	_, _, leakedStmt, err := h.HandleStmtPrepare("SELECT name FROM items WHERE id = ?")
+	if err != nil {
+		t.Fatalf("prepare leakedStmt: %v", err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("Handler.Close() failed: %v", err)
+	}
+	if _, err := leakedStmt.(*sql.Stmt).Query(42); err == nil {
+		t.Fatal("expected prepared statement to be closed after Handler.Close()")
+	}
 }

@@ -2,16 +2,17 @@ package postgresql
 
 import (
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -52,7 +53,9 @@ func NewServer(cfg Config) (*Server, error) {
 		wire.Logger(slog.Default()),
 		wire.SessionAuthStrategy(
 			wire.ClearTextPassword(func(ctx context.Context, database, username, password string) (context.Context, bool, error) {
-				if username == cfg.User && password == cfg.Pass {
+				userMatch := subtle.ConstantTimeCompare([]byte(username), []byte(cfg.User)) == 1
+				passMatch := subtle.ConstantTimeCompare([]byte(password), []byte(cfg.Pass)) == 1
+				if userMatch && passMatch {
 					slog.InfoContext(ctx, "pg-wire: authenticated", "database", database, "user", username, "remote", wire.RemoteAddress(ctx))
 					return ctx, true, nil
 				}
@@ -106,7 +109,7 @@ var reUndo = regexp.MustCompile(`(?i)^UNDO(\s|E|T)\s*([^;\s]+)`)
 
 func parseFn(createDatabaseOptions sqlite.LoadConfig) wire.ParseFn {
 	return func(ctx context.Context, sql wire.Query) (wire.PreparedStatements, error) {
-		slog.InfoContext(ctx, "pg-wire: query received", "remote", wire.RemoteAddress(ctx), "sql", sql)
+		slog.DebugContext(ctx, "pg-wire: query received", "remote", wire.RemoteAddress(ctx), "sql", sql)
 		trimmedQuery := strings.TrimSpace(sql.Query)
 		upper := strings.ToUpper(trimmedQuery)
 		if strings.HasPrefix(upper, "-- PING") {
@@ -200,14 +203,9 @@ func parseFn(createDatabaseOptions sqlite.LoadConfig) wire.ParseFn {
 				return nil, err
 			}
 			if dbfile != "" {
-				err = os.Remove(dbfile)
-				if err != nil && !errors.Is(err, os.ErrNotExist) {
+				if err := sqlite.RemoveDatabaseFiles(dbfile); err != nil {
 					return nil, fmt.Errorf("failed to remove database file: %v", err)
 				}
-				os.Remove(dbfile + "-shm")
-				os.Remove(dbfile + "-wal")
-				os.Remove(dbfile + "-pagemap")
-				os.Remove(dbfile + "-log-*")
 			}
 			return wire.Prepared(wire.NewStatement(func(ctx context.Context, writer wire.DataWriter, parameters []wire.Parameter) error {
 				return writer.Complete("OK")
@@ -354,27 +352,24 @@ func parseFn(createDatabaseOptions sqlite.LoadConfig) wire.ParseFn {
 
 		switch {
 		case stmt.Begin():
-			err = begin(ctx, db)
-			if err != nil {
-				return nil, err
-			}
-			return wire.Prepared(wire.NewStatement(func(ctx context.Context, writer wire.DataWriter, parameters []wire.Parameter) error {
+			return wire.Prepared(wire.NewStatement(func(ctxHandler context.Context, writer wire.DataWriter, parameters []wire.Parameter) error {
+				if err := begin(ctxHandler, db); err != nil {
+					return err
+				}
 				return writer.Empty()
 			})), nil
 		case stmt.Commit():
-			err = commit(ctx)
-			if err != nil {
-				return nil, err
-			}
 			return wire.Prepared(wire.NewStatement(func(ctxHandler context.Context, writer wire.DataWriter, parameters []wire.Parameter) error {
+				if err := commit(ctxHandler); err != nil {
+					return err
+				}
 				return writer.Empty()
 			})), nil
 		case stmt.Rollback():
-			err = rollback(ctx)
-			if err != nil {
-				return nil, err
-			}
-			return wire.Prepared(wire.NewStatement(func(ctx context.Context, writer wire.DataWriter, parameters []wire.Parameter) error {
+			return wire.Prepared(wire.NewStatement(func(ctxHandler context.Context, writer wire.DataWriter, parameters []wire.Parameter) error {
+				if err := rollback(ctxHandler); err != nil {
+					return err
+				}
 				return writer.Empty()
 			})), nil
 		}
@@ -387,51 +382,163 @@ type execerQuerier interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
+func resolveExecerQuerier(ctxHandle, ctxParse context.Context, db *sql.DB) execerQuerier {
+	if tx, ok := wire.GetAttribute(ctxHandle, transactionAttribute); ok && tx != nil {
+		return tx.(*sql.Tx)
+	}
+	if tx, ok := wire.GetAttribute(ctxParse, transactionAttribute); ok && tx != nil {
+		return tx.(*sql.Tx)
+	}
+	return db
+}
+
+func completeNoReturning(writer wire.DataWriter, stmt *ha.Statement, rowsAffected int64) error {
+	switch {
+	case stmt.IsInsert():
+		return writer.Complete(fmt.Sprintf("INSERT 0 %d", rowsAffected))
+	case stmt.IsDelete():
+		return writer.Complete(fmt.Sprintf("DELETE %d", rowsAffected))
+	case stmt.IsUpdate():
+		return writer.Complete(fmt.Sprintf("UPDATE %d", rowsAffected))
+	case stmt.Type() != ha.TypeOther:
+		return writer.Complete(stmt.Type())
+	default:
+		return writer.Empty()
+	}
+}
+
+func containsWildcardColumn(cols []string) bool {
+	for _, col := range cols {
+		if strings.Contains(col, "*") {
+			return true
+		}
+	}
+	return false
+}
+
 func handler(ctx context.Context, stmt *ha.Statement, db *sql.DB) (wire.PreparedStatements, error) {
 	if len(stmt.Parameters()) > 0 {
 		return handlerPrepared(ctx, stmt, db)
 	}
-	var (
-		eq  execerQuerier
-		err error
-	)
-	if tx, ok := wire.GetAttribute(ctx, transactionAttribute); ok && tx != nil {
-		ctxTx := tx.(*sql.Tx)
-		eq = ctxTx
-	} else {
-		eq = db
+
+	// Non-returning DML and DDL statements have no result columns; execute them
+	// during the Execute phase rather than prematurely during Parse.
+	if !sqlite.IsQuery(ctx, stmt.Source()) {
+		handle := func(ctxHandle context.Context, writer wire.DataWriter, parameters []wire.Parameter) error {
+			eq := resolveExecerQuerier(ctxHandle, ctx, db)
+			resp, err := sqlite.Exec(ctxHandle, eq, stmt.Source(), nil)
+			if err != nil {
+				return err
+			}
+			return completeNoReturning(writer, stmt, resp.RowsAffected)
+		}
+		return wire.Prepared(wire.NewStatement(handle)), nil
 	}
+
+	// SELECT queries with explicit column list can also defer execution to Execute.
+	if !stmt.HasReturning() {
+		if cols := stmt.Columns(); len(cols) > 0 && !containsWildcardColumn(cols) {
+			columns := make([]wire.Column, len(cols))
+			for i, col := range cols {
+				columns[i] = wire.Column{
+					Table: 0,
+					Name:  col,
+					Oid:   pgtype.TextOID,
+					Width: columnWidth,
+				}
+			}
+			handle := func(ctxHandle context.Context, writer wire.DataWriter, parameters []wire.Parameter) error {
+				eq := resolveExecerQuerier(ctxHandle, ctx, db)
+				resp, err := sqlite.Exec(ctxHandle, eq, stmt.Source(), nil)
+				if err != nil {
+					return err
+				}
+				if resp.NoReturning {
+					return completeNoReturning(writer, stmt, resp.RowsAffected)
+				}
+				for _, row := range resp.Rows {
+					if err := writeRow(writer, row); err != nil {
+						slog.ErrorContext(ctxHandle, "pg-wire: write row", "error", err)
+						return err
+					}
+				}
+				if err := writer.Complete(fmt.Sprintf("SELECT %d", len(resp.Rows))); err != nil {
+					slog.ErrorContext(ctxHandle, "pg-wire: write data", "error", err, "query", stmt.Source())
+					return err
+				}
+				return nil
+			}
+			return wire.Prepared(wire.NewStatement(handle, wire.WithColumns(columns))), nil
+		}
+	}
+
+	eq := resolveExecerQuerier(ctx, ctx, db)
 	if eq == nil {
-		panic("eq nil")
+		return nil, errors.New("database connection is nil")
 	}
+
+	// For non-mutating queries with dynamic columns (e.g. SELECT *, SELECT count(*), PRAGMA),
+	// inspect column names at Parse time and execute fresh on every Execute call.
+	if !stmt.HasReturning() {
+		rows, err := eq.QueryContext(ctx, stmt.Source())
+		if err != nil {
+			return nil, err
+		}
+		colNames, colErr := rows.Columns()
+		_ = rows.Close()
+		if colErr != nil {
+			return nil, colErr
+		}
+		if len(colNames) == 0 {
+			handle := func(ctxHandle context.Context, writer wire.DataWriter, parameters []wire.Parameter) error {
+				execTarget := resolveExecerQuerier(ctxHandle, ctx, db)
+				resp, err := sqlite.Exec(ctxHandle, execTarget, stmt.Source(), nil)
+				if err != nil {
+					return err
+				}
+				return completeNoReturning(writer, stmt, resp.RowsAffected)
+			}
+			return wire.Prepared(wire.NewStatement(handle)), nil
+		}
+		columns := make([]wire.Column, len(colNames))
+		for i, col := range colNames {
+			columns[i] = wire.Column{
+				Table: 0,
+				Name:  col,
+				Oid:   pgtype.TextOID,
+				Width: columnWidth,
+			}
+		}
+		handle := func(ctxHandle context.Context, writer wire.DataWriter, parameters []wire.Parameter) error {
+			execTarget := resolveExecerQuerier(ctxHandle, ctx, db)
+			resp, err := sqlite.Exec(ctxHandle, execTarget, stmt.Source(), nil)
+			if err != nil {
+				return err
+			}
+			for _, row := range resp.Rows {
+				if err := writeRow(writer, row); err != nil {
+					slog.ErrorContext(ctxHandle, "pg-wire: write row", "error", err)
+					return err
+				}
+			}
+			if err := writer.Complete(fmt.Sprintf("SELECT %d", len(resp.Rows))); err != nil {
+				slog.ErrorContext(ctxHandle, "pg-wire: write data", "error", err, "query", stmt.Source())
+				return err
+			}
+			return nil
+		}
+		return wire.Prepared(wire.NewStatement(handle, wire.WithColumns(columns))), nil
+	}
+
 	resp, err := sqlite.Exec(ctx, eq, stmt.Source(), nil)
 	if err != nil {
 		return nil, err
 	}
 
 	if resp.NoReturning {
-		switch {
-		case stmt.IsInsert():
-			return wire.Prepared(wire.NewStatement(func(ctx context.Context, writer wire.DataWriter, parameters []wire.Parameter) error {
-				return writer.Complete(fmt.Sprintf("INSERT 0 %d", resp.RowsAffected))
-			})), nil
-		case stmt.IsDelete():
-			return wire.Prepared(wire.NewStatement(func(ctx context.Context, writer wire.DataWriter, parameters []wire.Parameter) error {
-				return writer.Complete(fmt.Sprintf("DELETE %d", resp.RowsAffected))
-			})), nil
-		case stmt.IsUpdate():
-			return wire.Prepared(wire.NewStatement(func(ctx context.Context, writer wire.DataWriter, parameters []wire.Parameter) error {
-				return writer.Complete(fmt.Sprintf("UPDATE %d", resp.RowsAffected))
-			})), nil
-		case stmt.Type() != ha.TypeOther:
-			return wire.Prepared(wire.NewStatement(func(ctx context.Context, writer wire.DataWriter, parameters []wire.Parameter) error {
-				return writer.Complete(stmt.Type())
-			})), nil
-		default:
-			return wire.Prepared(wire.NewStatement(func(ctx context.Context, writer wire.DataWriter, parameters []wire.Parameter) error {
-				return writer.Empty()
-			})), nil
-		}
+		return wire.Prepared(wire.NewStatement(func(ctx context.Context, writer wire.DataWriter, parameters []wire.Parameter) error {
+			return completeNoReturning(writer, stmt, resp.RowsAffected)
+		})), nil
 	}
 
 	columns := make([]wire.Column, len(resp.Columns))
@@ -444,17 +551,27 @@ func handler(ctx context.Context, stmt *ha.Statement, db *sql.DB) (wire.Prepared
 		}
 	}
 
-	handle := func(_ context.Context, writer wire.DataWriter, parameters []wire.Parameter) error {
-		for _, row := range resp.Rows {
+	var usedInitial atomic.Bool
+	handle := func(ctxHandle context.Context, writer wire.DataWriter, parameters []wire.Parameter) error {
+		curResp := resp
+		if usedInitial.Swap(true) {
+			execTarget := resolveExecerQuerier(ctxHandle, ctx, db)
+			var execErr error
+			curResp, execErr = sqlite.Exec(ctxHandle, execTarget, stmt.Source(), nil)
+			if execErr != nil {
+				return execErr
+			}
+		}
+		for _, row := range curResp.Rows {
 			err := writeRow(writer, row)
 			if err != nil {
-				slog.ErrorContext(ctx, "pg-wire: write row", "error", err)
+				slog.ErrorContext(ctxHandle, "pg-wire: write row", "error", err)
 				return err
 			}
 		}
-		err := writer.Complete(fmt.Sprintf("SELECT %d", len(resp.Rows)))
+		err := writer.Complete(fmt.Sprintf("SELECT %d", len(curResp.Rows)))
 		if err != nil {
-			slog.ErrorContext(ctx, "pg-wire: write data", "error", err, "query", stmt.Source())
+			slog.ErrorContext(ctxHandle, "pg-wire: write data", "error", err, "query", stmt.Source())
 			return err
 		}
 		return nil
@@ -487,22 +604,26 @@ func handlerPrepared(ctx context.Context, stmt *ha.Statement, db *sql.DB) (wire.
 		options = append(options, wire.WithColumns(columns))
 	}
 	handle := func(ctxHandle context.Context, writer wire.DataWriter, parameters []wire.Parameter) error {
-		var eq execerQuerier
-		if tx, ok := wire.GetAttribute(ctxHandle, transactionAttribute); ok && tx != nil {
-			eq = tx.(*sql.Tx)
-		} else if tx, ok := wire.GetAttribute(ctx, transactionAttribute); ok && tx != nil {
-			eq = tx.(*sql.Tx)
-		} else {
-			eq = db
-		}
-		params := make(map[string]any)
+		eq := resolveExecerQuerier(ctxHandle, ctx, db)
+		params := make(map[string]any, len(parameters))
 		for i, p := range parameters {
-			value, err := p.Scan(25) // postgresql OID type text -> oid.T_text
-			if err != nil {
-				slog.ErrorContext(ctxHandle, "pg-wire: parameter scan", "error", err)
-				return err
+			if i >= len(bindParameters) {
+				break
 			}
-			params[bindParameters[i]] = value
+			if p.Value() == nil {
+				params[bindParameters[i]] = nil
+				continue
+			}
+			if p.Format() == wire.TextFormat {
+				value, err := p.Scan(pgtype.TextOID)
+				if err != nil {
+					slog.ErrorContext(ctxHandle, "pg-wire: parameter scan", "error", err)
+					return err
+				}
+				params[bindParameters[i]] = value
+			} else {
+				params[bindParameters[i]] = p.Value()
+			}
 		}
 		resp, err := sqlite.Exec(ctxHandle, eq, stmt.Source(), params)
 		if err != nil {
@@ -511,18 +632,7 @@ func handlerPrepared(ctx context.Context, stmt *ha.Statement, db *sql.DB) (wire.
 		}
 
 		if resp.NoReturning {
-			switch {
-			case stmt.IsInsert():
-				return writer.Complete(fmt.Sprintf("INSERT 0 %d", resp.RowsAffected))
-			case stmt.IsDelete():
-				return writer.Complete(fmt.Sprintf("DELETE %d", resp.RowsAffected))
-			case stmt.IsUpdate():
-				return writer.Complete(fmt.Sprintf("UPDATE %d", resp.RowsAffected))
-			case stmt.Type() != ha.TypeOther:
-				return writer.Complete(stmt.Type())
-			default:
-				return writer.Empty()
-			}
+			return completeNoReturning(writer, stmt, resp.RowsAffected)
 		}
 
 		for _, row := range resp.Rows {

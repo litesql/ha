@@ -3,11 +3,11 @@ package sqlite
 import (
 	"context"
 	"database/sql"
-	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -52,18 +52,25 @@ var (
 
 	dbs                 = make(map[string]*connectorDB)
 	proxiedSubscription = make(map[string]stoppableSubscription)
+	proxiedErrors       = make(map[string]error)
 	muDBs               sync.RWMutex
 )
 
-var reDateTime = regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}`)
+var (
+	reDateTime     = regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}`)
+	reSafeDateTime = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z`)
+	reMySQLAuth    = regexp.MustCompile(`^([^:@/]+):([^@]+)@((?:tcp|unix)\([^)]*\)/.*)`)
+)
 
 type LoadConfig struct {
 	Dir                string
 	MemDB              bool
+	PreloadFile        string
 	DefaultDSNParams   string
 	FromLatestSnapshot bool
 	DeliverPolicy      string
 	MaxConns           int
+	Extensions         []string
 	ProxiedDBConfig    ProxiedDBConfig
 	Options            []ha.Option
 }
@@ -124,6 +131,7 @@ func Load(ctx context.Context, dsn string, cfg LoadConfig) error {
 				sub.Stop()
 				delete(proxiedSubscription, id)
 			}
+			delete(proxiedErrors, id)
 			if db != nil {
 				_ = db.Close()
 			}
@@ -186,12 +194,24 @@ func Load(ctx context.Context, dsn string, cfg LoadConfig) error {
 
 	options = append(options, ha.WithAutoStart(false))
 	var (
-		snapshotReader  io.ReadCloser
 		preloadFilename string
+		tempSnapshot    string
 	)
+	defer func() {
+		if tempSnapshot != "" {
+			_ = os.Remove(tempSnapshot)
+		}
+	}()
+
+	rawFilename := filenameFromDSN(dsn)
+	openDSN := dsn
+	if cfg.MemDB {
+		openDSN = normalizeMemDBDSN(dsn, id)
+	}
+
 	if cfg.FromLatestSnapshot {
-		slog.Info("loading latest snapshot from NATS JetStream Object Store", "dsn", dsn)
-		sequence, reader, err := ha.LatestSnapshot(ctx, dsn, cfg.Options...)
+		slog.Info("loading latest snapshot from NATS JetStream Object Store", "dsn", RedactDSN(openDSN))
+		sequence, reader, err := ha.LatestSnapshot(ctx, openDSN, cfg.Options...)
 		if err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
 			return fmt.Errorf("failed to load latest snapshot: %w", err)
 		}
@@ -203,9 +223,24 @@ func Load(ctx context.Context, dsn string, cfg LoadConfig) error {
 		if reader != nil {
 			defer reader.Close()
 			if cfg.MemDB {
-				snapshotReader = reader
+				tmpFile, err := os.CreateTemp("", "ha-snapshot-*.db")
+				if err != nil {
+					return fmt.Errorf("failed to create temporary snapshot file: %w", err)
+				}
+				tempSnapshot = tmpFile.Name()
+				if _, err := io.Copy(tmpFile, reader); err != nil {
+					_ = tmpFile.Close()
+					return fmt.Errorf("failed to stream snapshot to temporary file: %w", err)
+				}
+				if err := tmpFile.Close(); err != nil {
+					return fmt.Errorf("failed to close temporary snapshot file: %w", err)
+				}
+				preloadFilename = tempSnapshot
 			} else {
-				filename := filenameFromDSN(dsn)
+				filename := rawFilename
+				if err := os.MkdirAll(filepath.Dir(filename), 0o755); err != nil {
+					return fmt.Errorf("failed to create snapshot directory for %q: %w", filename, err)
+				}
 				f, err := os.Create(filename)
 				if err != nil {
 					return fmt.Errorf("failed to create snapshot file %q: %w", filename, err)
@@ -215,48 +250,56 @@ func Load(ctx context.Context, dsn string, cfg LoadConfig) error {
 					f.Close()
 					return fmt.Errorf("failed to write snapshot file %q: %w", filename, err)
 				}
-				f.Close()
+				if err := f.Close(); err != nil {
+					return fmt.Errorf("failed to close snapshot file %q: %w", filename, err)
+				}
 				slog.Info("loading snapshot", "filename", filename)
 			}
 		}
-		connector, err = newConnector(dsn, options...)
+		connector, err = newConnector(openDSN, cfg.Extensions, options...)
 		if err != nil {
 			return err
 		}
 	} else {
 		if cfg.MemDB {
-			slog.Info("using in-memory database", "dsn", dsn)
-			filename := filenameFromDSN(dsn)
+			slog.Info("using in-memory database", "dsn", RedactDSN(openDSN))
+			candidateFile := cfg.PreloadFile
+			if candidateFile == "" {
+				candidateFile = rawFilename
+			}
 			options := slices.Clone(options)
-			if filename != "" && cfg.DeliverPolicy == "" {
-				matched := reDateTime.MatchString(filepath.Base(filename))
-				if matched {
-					dateTime := filepath.Base(filename)[0:len(time.DateTime)]
-					_, err := time.Parse(time.DateTime, dateTime)
-					if err == nil {
-						policy := fmt.Sprintf("by_start_time=%s", dateTime)
-						options = append(options, ha.WithDeliverPolicy(policy))
-					}
+			if candidateFile != "" && cfg.DeliverPolicy == "" {
+				if startPolicy := inferStartTimePolicy(filepath.Base(candidateFile)); startPolicy != "" {
+					options = append(options, ha.WithDeliverPolicy(startPolicy))
 				}
 			}
 			var err error
-			connector, err = newConnector(dsn, options...)
+			connector, err = newConnector(openDSN, cfg.Extensions, options...)
 			if err != nil {
 				return err
 			}
 
-			if filename != "" {
-				fi, err := os.Stat(filename)
-				if err == nil && !fi.IsDir() {
-					preloadFilename = filename
+			if candidateFile != "" {
+				if fi, err := os.Stat(candidateFile); err == nil && !fi.IsDir() {
+					preloadFilename = candidateFile
 				}
 			}
 		} else {
-			slog.Info("using data source name", "dsn", dsn)
+			slog.Info("using data source name", "dsn", RedactDSN(openDSN))
 			var err error
-			connector, err = newConnector(dsn, options...)
+			connector, err = newConnector(openDSN, cfg.Extensions, options...)
 			if err != nil {
 				return err
+			}
+		}
+	}
+
+	if isMultiwriterDSN(openDSN) {
+		if pub := connector.Publisher(); pub != nil {
+			_, isNoop := pub.(*ha.NoopPublisher)
+			_, isTwoPhaseOrAsync := pub.(ha.TwoPhaseCommitPreparer)
+			if !isNoop && !isTwoPhaseOrAsync {
+				slog.Warn("multiwriter/hctree is enabled with synchronous commit-hook replication; enable --async-replication to avoid premature replication on SQLITE_BUSY_SNAPSHOT conflicts", "db", id)
 			}
 		}
 	}
@@ -266,20 +309,19 @@ func Load(ctx context.Context, dsn string, cfg LoadConfig) error {
 		<-connector.LeaderProvider().Ready()
 	}
 
+	if cfg.MaxConns <= 0 {
+		cfg.MaxConns = 1
+	}
 	db = sql.OpenDB(connector)
 	db.SetConnMaxIdleTime(0)
 	db.SetConnMaxLifetime(0)
 	db.SetMaxOpenConns(cfg.MaxConns)
 	db.SetMaxIdleConns(cfg.MaxConns)
 
-	if snapshotReader != nil {
-		if err := deserializeFromReader(ctx, db, snapshotReader); err != nil {
-			return fmt.Errorf("failed to load latest snapshot: %w", err)
-		}
-	} else if preloadFilename != "" {
-		slog.Info("loading database", "file", preloadFilename)
-		if err := deserialize(ctx, db, preloadFilename); err != nil {
-			return fmt.Errorf("failed to load database %q: %w", preloadFilename, err)
+	if preloadFilename != "" {
+		slog.Info("restoring database into memory", "source", preloadFilename)
+		if err := restoreFromFile(ctx, db, preloadFilename); err != nil {
+			return fmt.Errorf("failed to restore database %q into memory: %w", preloadFilename, err)
 		}
 	}
 
@@ -296,7 +338,7 @@ func Load(ctx context.Context, dsn string, cfg LoadConfig) error {
 	if cfg.ProxiedDBConfig.LocalDB == id {
 		switch {
 		case cfg.ProxiedDBConfig.PgDSN != "":
-			slog.Info("setting up replication proxy", "source_dsn", cfg.ProxiedDBConfig.PgDSN, "publication", cfg.ProxiedDBConfig.PgPublicationName, "slot", cfg.ProxiedDBConfig.PgSlotName)
+			slog.Info("setting up replication proxy", "source_dsn", RedactDSN(cfg.ProxiedDBConfig.PgDSN), "publication", cfg.ProxiedDBConfig.PgPublicationName, "slot", cfg.ProxiedDBConfig.PgSlotName)
 			info, err := pgreplication.CreateSlot(cfg.ProxiedDBConfig.PgDSN, cfg.ProxiedDBConfig.PgSlotName)
 			if err != nil {
 				slog.Warn("failed to create replication slot", "error", err)
@@ -319,9 +361,11 @@ func Load(ctx context.Context, dsn string, cfg LoadConfig) error {
 			if err != nil {
 				return fmt.Errorf("create proxied tracker table: %w", err)
 			}
-			go subscription.Start(slog.Default(), pgCheckpointLoader(db), true)
+			superviseProxiedSubscription(id, subscription, func() error {
+				return subscription.Start(slog.Default(), pgCheckpointLoader(db), true)
+			})
 		case cfg.ProxiedDBConfig.MysqlDSN != "":
-			slog.Info("setting up replication proxy", "source_dsn", cfg.ProxiedDBConfig.MysqlDSN, "id", cfg.ProxiedDBConfig.MysqlID, "includes", cfg.ProxiedDBConfig.MysqlInclude, "excludes", cfg.ProxiedDBConfig.MysqlExclude, "dump", cfg.ProxiedDBConfig.MysqlDumpBin, "dump_db", cfg.ProxiedDBConfig.MysqlDumpDB, "dump_tables", cfg.ProxiedDBConfig.MysqlDumpTables)
+			slog.Info("setting up replication proxy", "source_dsn", RedactDSN(cfg.ProxiedDBConfig.MysqlDSN), "id", cfg.ProxiedDBConfig.MysqlID, "includes", cfg.ProxiedDBConfig.MysqlInclude, "excludes", cfg.ProxiedDBConfig.MysqlExclude, "dump", cfg.ProxiedDBConfig.MysqlDumpBin, "dump_db", cfg.ProxiedDBConfig.MysqlDumpDB, "dump_tables", cfg.ProxiedDBConfig.MysqlDumpTables)
 			subscription, err := mysqlreplication.Subscribe(mysqlreplication.Config{
 				DSN:                cfg.ProxiedDBConfig.MysqlDSN,
 				IncludeTablesRegex: cfg.ProxiedDBConfig.MysqlInclude,
@@ -341,7 +385,9 @@ func Load(ctx context.Context, dsn string, cfg LoadConfig) error {
 			if err != nil {
 				return fmt.Errorf("create proxied tracker table: %w", err)
 			}
-			go subscription.Start(slog.Default(), mysqlCheckpointLoader(db), true)
+			superviseProxiedSubscription(id, subscription, func() error {
+				return subscription.Start(slog.Default(), mysqlCheckpointLoader(db), true)
+			})
 		case cfg.ProxiedDBConfig.DebeziumBroker != "":
 			var opts []kgo.Opt
 			opts = append(opts, kgo.SeedBrokers(strings.Split(cfg.ProxiedDBConfig.DebeziumBroker, ",")...))
@@ -357,7 +403,10 @@ func Load(ctx context.Context, dsn string, cfg LoadConfig) error {
 			if err != nil {
 				return fmt.Errorf("create proxied tracker table: %w", err)
 			}
-			go consumer.Start(slog.Default(), handleDebeziumProxiedChanges(db))
+			superviseProxiedSubscription(id, consumer, func() error {
+				consumer.Start(slog.Default(), handleDebeziumProxiedChanges(db))
+				return nil
+			})
 		}
 	}
 	if err := connector.Start(db); err != nil {
@@ -373,14 +422,71 @@ func Load(ctx context.Context, dsn string, cfg LoadConfig) error {
 		connector:   connector,
 		proxiedDB:   proxiedDB,
 		memDB:       cfg.MemDB,
-		multiwriter: isMultiwriterDSN(dsn),
+		multiwriter: isMultiwriterDSN(openDSN),
 	}
 	dbs[id] = connDB
 	if defaultDB {
 		dbs[""] = connDB
 	}
 	loaded = true
+	entries, err := os.ReadDir(filepath.Dir(dbfile))
+	if err == nil {
+		base := filepath.Base(dbfile)
+		shardPrefix := base + "-"
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			if !strings.HasPrefix(name, shardPrefix) {
+				continue
+			}
+			// HC-Tree multi-file shards (PRAGMA hct_ndbfile = N) are named <dbfile>-1 .. <dbfile>-127.
+			suffix := name[len(shardPrefix):]
+			if shardNum, convErr := strconv.Atoi(suffix); convErr == nil && shardNum >= 1 {
+				_ = os.Remove(filepath.Join(filepath.Dir(dbfile), name))
+			}
+		}
+	}
 	return nil
+}
+
+func superviseProxiedSubscription(id string, sub stoppableSubscription, run func() error) {
+	go func() {
+		err := run()
+		muDBs.Lock()
+		stillActive := proxiedSubscription[id] == sub
+		if stillActive && err != nil {
+			proxiedErrors[id] = err
+		}
+		muDBs.Unlock()
+		if stillActive && err != nil {
+			slog.Error("proxied replication stopped with error", "db", id, "error", err)
+		}
+	}()
+}
+
+func CheckReady(ctx context.Context) error {
+	muDBs.RLock()
+	defaultConn, ok := dbs[""]
+	if !ok || defaultConn == nil {
+		muDBs.RUnlock()
+		return fmt.Errorf("%w: \"\"", ErrDatabaseNotFound)
+	}
+	var proxyErr error
+	for id, conn := range dbs {
+		if id != "" && conn == defaultConn {
+			proxyErr = proxiedErrors[id]
+			break
+		}
+	}
+	db := defaultConn.db
+	muDBs.RUnlock()
+
+	if proxyErr != nil {
+		return fmt.Errorf("proxied replication unhealthy: %w", proxyErr)
+	}
+	return db.QueryRowContext(ctx, "SELECT 1").Scan(new(int))
 }
 
 type Request struct {
@@ -392,6 +498,7 @@ type Response struct {
 	Columns      []string `json:"columns"`
 	Rows         [][]any  `json:"rows"`
 	RowsAffected int64    `json:"-"`
+	LastInsertID int64    `json:"-"`
 	NoReturning  bool     `json:"-"`
 }
 
@@ -413,13 +520,77 @@ func IsQuery(ctx context.Context, sql string) bool {
 		strings.Contains(upper, " RETURNING ")
 }
 
-func Exec(ctx context.Context, eq execerQuerier, sql string, params map[string]any) (*Response, error) {
-	slog.Debug("Executing statement", "sql", sql, "params", params)
-	if IsQuery(ctx, sql) {
-		return doQuery(ctx, eq, sql, params)
+func isTransactionalWrite(ctx context.Context, sqlStr string) bool {
+	if stmt, err := ha.ParseStatement(ctx, sqlStr); err == nil {
+		if stmt.Begin() || stmt.Commit() || stmt.Rollback() || stmt.Type() == ha.TypePragma {
+			return false
+		}
+		if stmt.IsInsert() || stmt.IsUpdate() || stmt.IsDelete() {
+			return true
+		}
+	}
+	upper := strings.ToUpper(strings.TrimSpace(sqlStr))
+	return strings.HasPrefix(upper, "INSERT ") ||
+		strings.HasPrefix(upper, "REPLACE ") ||
+		strings.HasPrefix(upper, "UPDATE ") ||
+		strings.HasPrefix(upper, "DELETE ")
+}
+
+func isMultiwriterDB(db *sql.DB) bool {
+	if db == nil {
+		return false
+	}
+	muDBs.RLock()
+	defer muDBs.RUnlock()
+	for _, connDB := range dbs {
+		if connDB != nil && connDB.db == db {
+			return connDB.multiwriter
+		}
+	}
+	return false
+}
+
+func Exec(ctx context.Context, eq execerQuerier, sqlStr string, params map[string]any) (*Response, error) {
+	slog.Debug("Executing statement", "sql", sqlStr)
+	if db, ok := eq.(*sql.DB); ok && isMultiwriterDB(db) {
+		if isTransactionalWrite(ctx, sqlStr) {
+			resps, err := runTransactionWithRetry(ctx, db, []Request{{Sql: sqlStr, Params: params}}, true)
+			if err != nil {
+				return nil, err
+			}
+			return resps[0], nil
+		}
+		return execWithBusyRetry(ctx, db, sqlStr, params)
+	}
+	if IsQuery(ctx, sqlStr) {
+		return doQuery(ctx, eq, sqlStr, params)
 	}
 
-	return doExec(ctx, eq, sql, params)
+	return doExec(ctx, eq, sqlStr, params)
+}
+
+func execWithBusyRetry(ctx context.Context, eq execerQuerier, sqlStr string, params map[string]any) (*Response, error) {
+	const maxBusyRetries = 200
+	isQuery := IsQuery(ctx, sqlStr)
+	var retries int
+	for {
+		var (
+			res *Response
+			err error
+		)
+		if isQuery {
+			res, err = doQuery(ctx, eq, sqlStr, params)
+		} else {
+			res, err = doExec(ctx, eq, sqlStr, params)
+		}
+		if err == nil || !isSQLiteBusyError(err) || retries >= maxBusyRetries {
+			return res, err
+		}
+		if err := sleepBusyBackoff(ctx, retries); err != nil {
+			return nil, err
+		}
+		retries++
+	}
 }
 
 func Databases() []string {
@@ -491,21 +662,34 @@ func Connector(id string) (*ha.Connector, error) {
 }
 
 func Transaction(ctx context.Context, db *sql.DB, queries []Request) ([]*Response, error) {
-	muDBs.RLock()
-	multiwriter := false
-	for _, connDB := range dbs {
-		if connDB != nil && connDB.db == db {
-			multiwriter = connDB.multiwriter
+	return runTransactionWithRetry(ctx, db, queries, isMultiwriterDB(db))
+}
+
+func sleepBusyBackoff(ctx context.Context, retries int) error {
+	// Start at 100-300µs with full jitter, doubling up to 10ms max to avoid
+	// 10ms latency floors and thundering herds on HC-Tree / Multiwriter commits.
+	maxDelay := 200 * time.Microsecond
+	for range min(retries, 6) {
+		maxDelay *= 2
+		if maxDelay > 10*time.Millisecond {
+			maxDelay = 10 * time.Millisecond
 			break
 		}
 	}
-	muDBs.RUnlock()
-
-	return runTransactionWithRetry(ctx, db, queries, multiwriter)
+	half := maxDelay / 2
+	delay := half + time.Duration(rand.Int64N(int64(half)+1))
+	timer := time.NewTimer(delay)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func runTransactionWithRetry(ctx context.Context, db *sql.DB, queries []Request, multiwriter bool) ([]*Response, error) {
-	const maxBusyRetries = 100
+	const maxBusyRetries = 300
 	var retries int
 	for {
 		responses, err := runTransaction(ctx, db, queries)
@@ -515,21 +699,8 @@ func runTransactionWithRetry(ctx context.Context, db *sql.DB, queries []Request,
 		if !multiwriter || !isSQLiteBusyError(err) || retries >= maxBusyRetries {
 			return nil, err
 		}
-
-		delay := 10 * time.Millisecond
-		for range retries {
-			delay *= 2
-			if delay >= 100*time.Millisecond {
-				delay = 100 * time.Millisecond
-				break
-			}
-		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return nil, ctx.Err()
-		case <-timer.C:
+		if err := sleepBusyBackoff(ctx, retries); err != nil {
+			return nil, err
 		}
 		retries++
 	}
@@ -599,6 +770,7 @@ func Drop(ctx context.Context, id string) (string, error) {
 		proxiedSubscription[id].Stop()
 		delete(proxiedSubscription, id)
 	}
+	delete(proxiedErrors, id)
 	dbConnector.db.Close()
 	dbConnector.connector.Close()
 	if dbConnector.proxiedDB != nil {
@@ -606,6 +778,52 @@ func Drop(ctx context.Context, id string) (string, error) {
 	}
 	delete(dbs, id)
 	return filename, nil
+}
+
+func RemoveDatabaseFiles(dbfile string) error {
+	if dbfile == "" {
+		return nil
+	}
+	if err := os.Remove(dbfile); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for _, suffix := range []string{"-shm", "-wal", "-pagemap", "-journal"} {
+		_ = os.Remove(dbfile + suffix)
+	}
+	patterns := []string{
+		dbfile + "-log-*",
+		dbfile + "-mw*",
+		strings.TrimSuffix(dbfile, ".db") + "_history.db*",
+	}
+	for _, pattern := range patterns {
+		matches, err := filepath.Glob(pattern)
+		if err != nil {
+			continue
+		}
+		for _, m := range matches {
+			_ = os.Remove(m)
+		}
+	}
+	entries, err := os.ReadDir(filepath.Dir(dbfile))
+	if err == nil {
+		base := filepath.Base(dbfile)
+		shardPrefix := base + "-"
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			if !strings.HasPrefix(name, shardPrefix) {
+				continue
+			}
+			// HC-Tree multi-file shards (PRAGMA hct_ndbfile = N) are named <dbfile>-1 .. <dbfile>-127.
+			suffix := name[len(shardPrefix):]
+			if shardNum, convErr := strconv.Atoi(suffix); convErr == nil && shardNum >= 1 {
+				_ = os.Remove(filepath.Join(filepath.Dir(dbfile), name))
+			}
+		}
+	}
+	return nil
 }
 
 func Shutdown() {
@@ -617,6 +835,7 @@ func Shutdown() {
 		}
 		delete(proxiedSubscription, id)
 	}
+	clear(proxiedErrors)
 	for id, connDB := range dbs {
 		if id != "" && connDB != nil {
 			if connDB.db != nil {
@@ -631,55 +850,6 @@ func Shutdown() {
 		}
 		delete(dbs, id)
 	}
-}
-
-func deserializeFromReader(ctx context.Context, db *sql.DB, r io.Reader) error {
-	raw, err := io.ReadAll(r)
-	if err != nil {
-		return err
-	}
-	data := make([]byte, len(raw)*2)
-	copy(data, raw)
-	return deserializeBytes(ctx, db, data)
-}
-
-func deserialize(ctx context.Context, db *sql.DB, file string) error {
-	f, err := os.Open(file)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	fi, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	size := fi.Size()
-	data := make([]byte, size*2)
-	if _, err := io.ReadFull(f, data[:size]); err != nil {
-		return err
-	}
-	return deserializeBytes(ctx, db, data)
-}
-
-func deserializeBytes(ctx context.Context, db *sql.DB, data []byte) error {
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-
-	return conn.Raw(func(driverConn any) error {
-		dc, ok := driverConn.(driver.Conn)
-		if !ok {
-			return fmt.Errorf("not a driver.Conn")
-		}
-		deserializerConn, err := deserializerConn(dc)
-		if err != nil {
-			return err
-		}
-		return deserializerConn.Deserialize(data, "")
-	})
 }
 
 type querier interface {
@@ -743,6 +913,7 @@ func doExec(ctx context.Context, execer execer, query string, params map[string]
 		Columns:      []string{"rows_affected", "last_insert_id"},
 		Rows:         [][]any{{rowsAffected, lastInsertID}},
 		RowsAffected: rowsAffected,
+		LastInsertID: lastInsertID,
 		NoReturning:  true}, nil
 }
 
@@ -750,35 +921,35 @@ func getArgs(params map[string]any) []any {
 	if len(params) == 0 {
 		return nil
 	}
-	allPositional := false
-	nonEmptyCount := 0
+	keys := make([]string, 0, len(params))
 	for k := range params {
-		if k == "" {
-			continue
+		if k != "" {
+			keys = append(keys, k)
 		}
-		nonEmptyCount++
-		if isPositional(k) {
-			allPositional = true
-		} else {
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	slices.Sort(keys)
+
+	allPositional := true
+	for _, k := range keys {
+		if !isPositional(k) {
 			allPositional = false
 			break
 		}
 	}
-	if nonEmptyCount == 0 {
-		return nil
-	}
 	if allPositional {
-		if args, ok := getPositionalArgs(params, nonEmptyCount); ok {
+		if args, ok := getPositionalArgs(params, len(keys)); ok {
 			return args
 		}
 	}
-	var args []any = make([]any, 0, nonEmptyCount)
-	for k, v := range params {
-		if k == "" {
-			continue
-		}
-		if len(k) > 1 && (strings.HasPrefix(k, "$") || (strings.HasPrefix(k, "?") ||
-			strings.HasPrefix(k, ":") || strings.HasPrefix(k, "@"))) {
+	args := make([]any, 0, len(keys))
+	for _, origKey := range keys {
+		v := params[origKey]
+		k := origKey
+		if len(k) > 1 && (strings.HasPrefix(k, "$") || strings.HasPrefix(k, "?") ||
+			strings.HasPrefix(k, ":") || strings.HasPrefix(k, "@")) {
 			k = k[1:]
 		}
 		args = append(args, sql.Named(k, v))
@@ -787,17 +958,20 @@ func getArgs(params map[string]any) []any {
 }
 
 func isPositional(k string) bool {
-	if len(k) < 2 || k[0] != '$' {
+	if len(k) < 2 || (k[0] != '$' && k[0] != '?') {
 		return false
 	}
-	_, err := strconv.Atoi(k[1:])
-	return err == nil
+	n, err := strconv.Atoi(k[1:])
+	return err == nil && n > 0
 }
 
 func getPositionalArgs(params map[string]any, total int) ([]any, bool) {
 	args := make([]any, total)
 	for i := range total {
 		val, ok := params[fmt.Sprintf("$%d", i+1)]
+		if !ok {
+			val, ok = params[fmt.Sprintf("?%d", i+1)]
+		}
 		if !ok {
 			return nil, false
 		}
@@ -806,8 +980,80 @@ func getPositionalArgs(params map[string]any, total int) ([]any, bool) {
 	return args, true
 }
 
-type deserializer interface {
-	Deserialize(b []byte, schema string) error
+func inferStartTimePolicy(baseName string) string {
+	const safeLayout = "2006-01-02T15-04-05Z"
+	if reSafeDateTime.MatchString(baseName) && len(baseName) >= len(safeLayout) {
+		raw := baseName[:len(safeLayout)]
+		if t, err := time.Parse(safeLayout, raw); err == nil {
+			return fmt.Sprintf("by_start_time=%s", t.UTC().Format(time.DateTime))
+		}
+	}
+	if reDateTime.MatchString(baseName) && len(baseName) >= len(time.DateTime) {
+		raw := baseName[:len(time.DateTime)]
+		if _, err := time.Parse(time.DateTime, raw); err == nil {
+			return fmt.Sprintf("by_start_time=%s", raw)
+		}
+	}
+	return ""
+}
+
+func normalizeMemDBDSN(dsn, id string) string {
+	if id == "" {
+		id = "ha.db"
+	}
+	var rawQuery string
+	if idx := strings.Index(dsn, "?"); idx != -1 {
+		rawQuery = dsn[idx+1:]
+	}
+	vals, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		if rawQuery == "" {
+			return fmt.Sprintf("file:/%s?vfs=memdb", id)
+		}
+		if !strings.Contains(rawQuery, "vfs=memdb") {
+			rawQuery += "&vfs=memdb"
+		}
+		return fmt.Sprintf("file:/%s?%s", id, rawQuery)
+	}
+	vals.Set("vfs", "memdb")
+	return fmt.Sprintf("file:/%s?%s", id, vals.Encode())
+}
+
+func RedactDSN(dsn string) string {
+	if dsn == "" {
+		return ""
+	}
+	if matches := reMySQLAuth.FindStringSubmatch(dsn); len(matches) == 4 {
+		return fmt.Sprintf("%s:xxxxx@%s", matches[1], matches[3])
+	}
+	u, err := url.Parse(dsn)
+	if err != nil {
+		return dsn
+	}
+	if u.User != nil {
+		if _, hasPass := u.User.Password(); hasPass {
+			u.User = url.UserPassword(u.User.Username(), "xxxxx")
+		}
+	}
+	if u.RawQuery != "" {
+		q, qErr := url.ParseQuery(u.RawQuery)
+		if qErr == nil {
+			redacted := false
+			for k := range q {
+				lower := strings.ToLower(k)
+				if strings.Contains(lower, "pass") || strings.Contains(lower, "pwd") ||
+					strings.Contains(lower, "token") || strings.Contains(lower, "secret") ||
+					strings.Contains(lower, "key") {
+					q.Set(k, "xxxxx")
+					redacted = true
+				}
+			}
+			if redacted {
+				u.RawQuery = q.Encode()
+			}
+		}
+	}
+	return u.String()
 }
 
 func filenameFromDSN(dsn string) string {
@@ -926,16 +1172,25 @@ func applyProxiedChange(ctx context.Context, tx *sql.Tx, change proxiedChange) e
 		if len(change.ColumnNames) == 0 {
 			return fmt.Errorf("apply change: INSERT on %s without columns", table)
 		}
+		if len(change.ColumnNames) != len(change.ColumnValues) {
+			return fmt.Errorf("apply change: INSERT on %s column/value count mismatch (%d != %d)", table, len(change.ColumnNames), len(change.ColumnValues))
+		}
 		query = fmt.Sprintf("REPLACE INTO %s (%s) VALUES (%s)", table, quoteIdents(change.ColumnNames), placeholders(len(change.ColumnValues)))
 		_, err = tx.ExecContext(ctx, query, change.ColumnValues...)
 	case "UPDATE":
 		if len(change.ColumnNames) == 0 {
 			return fmt.Errorf("apply change: UPDATE on %s without columns", table)
 		}
+		if len(change.ColumnNames) != len(change.ColumnValues) {
+			return fmt.Errorf("apply change: UPDATE on %s column/value count mismatch (%d != %d)", table, len(change.ColumnNames), len(change.ColumnValues))
+		}
 		if len(change.OldKeyNames) == 0 {
 			query = fmt.Sprintf("REPLACE INTO %s (%s) VALUES (%s)", table, quoteIdents(change.ColumnNames), placeholders(len(change.ColumnValues)))
 			_, err = tx.ExecContext(ctx, query, change.ColumnValues...)
 			break
+		}
+		if len(change.OldKeyNames) != len(change.OldKeyValues) {
+			return fmt.Errorf("apply change: UPDATE on %s key/value count mismatch (%d != %d)", table, len(change.OldKeyNames), len(change.OldKeyValues))
 		}
 		setClauses := make([]string, len(change.ColumnNames))
 		for i, name := range change.ColumnNames {
@@ -966,6 +1221,9 @@ func applyProxiedChange(ctx context.Context, tx *sql.Tx, change proxiedChange) e
 		if len(change.ColumnNames) == 0 {
 			return fmt.Errorf("apply change: DELETE on %s without key columns", table)
 		}
+		if len(change.ColumnNames) != len(change.ColumnValues) {
+			return fmt.Errorf("apply change: DELETE on %s key/value count mismatch (%d != %d)", table, len(change.ColumnNames), len(change.ColumnValues))
+		}
 		whereClause := make([]string, len(change.ColumnNames))
 		var args []any
 		for i, col := range change.ColumnNames {
@@ -987,6 +1245,25 @@ func applyProxiedChange(ctx context.Context, tx *sql.Tx, change proxiedChange) e
 	}
 	if err != nil {
 		return fmt.Errorf("apply change: %s: %w", query, err)
+	}
+	entries, err := os.ReadDir(filepath.Dir(dbfile))
+	if err == nil {
+		base := filepath.Base(dbfile)
+		shardPrefix := base + "-"
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			if !strings.HasPrefix(name, shardPrefix) {
+				continue
+			}
+			// HC-Tree multi-file shards (PRAGMA hct_ndbfile = N) are named <dbfile>-1 .. <dbfile>-127.
+			suffix := name[len(shardPrefix):]
+			if shardNum, convErr := strconv.Atoi(suffix); convErr == nil && shardNum >= 1 {
+				_ = os.Remove(filepath.Join(filepath.Dir(dbfile), name))
+			}
+		}
 	}
 	return nil
 }

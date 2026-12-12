@@ -3,13 +3,12 @@ package mysql
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"log/slog"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
@@ -26,6 +25,8 @@ type Handler struct {
 	dbProvider            DBProvider
 	connectorProvider     ConnectorProvider
 	createDatabaseOptions sqlite.LoadConfig
+	stmtsMu               sync.Mutex
+	stmts                 map[*sql.Stmt]struct{}
 }
 
 type DBProvider func(dbName string) (*sql.DB, bool)
@@ -72,6 +73,13 @@ func (h *Handler) UseDB(dbName string) error {
 }
 
 func (h *Handler) Close() error {
+	h.stmtsMu.Lock()
+	for st := range h.stmts {
+		_ = st.Close()
+		delete(h.stmts, st)
+	}
+	h.stmtsMu.Unlock()
+
 	if h.tx != nil {
 		err := h.tx.Rollback()
 		h.tx = nil
@@ -81,17 +89,42 @@ func (h *Handler) Close() error {
 }
 
 var (
-	reComments = regexp.MustCompile(`(?s)/\*.*?\*/|--[^\r\n]*`)
-	reUndo     = regexp.MustCompile(`(?i)^UNDO(\s|E|T)\s*([^;\s]+)`)
-	reUse      = regexp.MustCompile(`(?i)^USE(?:\s+([^;\s]+.*?))?(?:\s*;)*$`)
+	reUndo        = regexp.MustCompile(`(?i)^UNDO(\s|E|T)\s*([^;\s]+)`)
+	reUse         = regexp.MustCompile(`(?i)^USE(?:\s+([^;\s]+.*?))?(?:\s*;)*$`)
+	reSetDatabase = regexp.MustCompile(`(?i)^SET\s+DATABASE\s*(?:=|TO)\s*([^;\s]+)`)
 )
+
+// stripLeadingSQLComments removes only leading whitespace and SQL comments (-- or /* ... */)
+// without altering optimizer hints (/*+ ... */) or comment-like tokens inside string literals.
+func stripLeadingSQLComments(s string) string {
+	for {
+		s = strings.TrimLeft(s, " \t\r\n")
+		if strings.HasPrefix(s, "--") {
+			if idx := strings.IndexByte(s, '\n'); idx != -1 {
+				s = s[idx+1:]
+				continue
+			}
+			return ""
+		}
+		if strings.HasPrefix(s, "/*") && !strings.HasPrefix(s, "/*+") {
+			if idx := strings.Index(s, "*/"); idx != -1 {
+				s = s[idx+2:]
+				continue
+			}
+			return ""
+		}
+		return s
+	}
+}
 
 func (h *Handler) HandleQuery(query string) (*mysql.Result, error) {
 	slog.Debug("Received: Query", "query", query)
-	cleanQuery := reComments.ReplaceAllString(query, "")
-	keepCaseQuery := strings.TrimSpace(cleanQuery)
-	cleanQuery = strings.ToUpper(keepCaseQuery)
+	keepCaseQuery := strings.TrimSpace(stripLeadingSQLComments(query))
+	cleanQuery := strings.ToUpper(keepCaseQuery)
 	cleanNoSemi := strings.TrimSpace(strings.TrimRight(cleanQuery, "; \t\r\n"))
+	if match := reSetDatabase.FindStringSubmatch(keepCaseQuery); len(match) == 2 {
+		return mysql.NewResultReserveResultset(0), h.UseDB(match[1])
+	}
 	// These queries are implemented for minimal support for MySQL Shell
 	if len(cleanQuery) > 4 && strings.HasPrefix(cleanQuery, "SET ") {
 		return mysql.NewResultReserveResultset(0), nil
@@ -189,14 +222,9 @@ func (h *Handler) HandleQuery(query string) (*mysql.Result, error) {
 			return nil, err
 		}
 		if dbfile != "" {
-			err = os.Remove(dbfile)
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
+			if err := sqlite.RemoveDatabaseFiles(dbfile); err != nil {
 				return nil, fmt.Errorf("failed to remove database file: %v", err)
 			}
-			os.Remove(dbfile + "-shm")
-			os.Remove(dbfile + "-wal")
-			os.Remove(dbfile + "-pagemap")
-			os.Remove(dbfile + "-log-*")
 		}
 		return mysql.NewResult(nil), nil
 	}
@@ -289,7 +317,7 @@ func (h *Handler) HandleQuery(query string) (*mysql.Result, error) {
 		return mysql.NewResult(resultSet), nil
 	}
 
-	if isSelect(cleanQuery) {
+	if isSelect(keepCaseQuery) {
 		rows, err := h.query(query)
 		if err != nil {
 			slog.Debug("Query error", "error", err)
@@ -341,6 +369,13 @@ func (h *Handler) HandleStmtPrepare(query string) (int, int, any, error) {
 	if err != nil {
 		return 0, 0, nil, err
 	}
+	h.stmtsMu.Lock()
+	if h.stmts == nil {
+		h.stmts = make(map[*sql.Stmt]struct{})
+	}
+	h.stmts[stmt] = struct{}{}
+	h.stmtsMu.Unlock()
+
 	params := strings.Count(query, "?")
 	if parsed, err := ha.ParseStatement(context.Background(), query); err == nil {
 		params = len(parsed.Parameters())
@@ -394,6 +429,9 @@ func (h *Handler) HandleStmtClose(context any) error {
 	slog.Debug("Received: StmtClose", "context", context)
 	switch stmt := context.(type) {
 	case *sql.Stmt:
+		h.stmtsMu.Lock()
+		delete(h.stmts, stmt)
+		h.stmtsMu.Unlock()
 		return stmt.Close()
 	default:
 		return fmt.Errorf("unknown statement context type")
@@ -466,7 +504,14 @@ func (h *Handler) exec(query string) (sql.Result, error) {
 	if h.db == nil {
 		return nil, fmt.Errorf("no database selected")
 	}
-	return h.db.Exec(query)
+	resp, err := sqlite.Exec(context.Background(), h.db, query, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &sqlResult{
+		affectedRows: uint64(resp.RowsAffected),
+		insertId:     uint64(resp.LastInsertID),
+	}, nil
 }
 
 func (h *Handler) query(query string) (*sql.Rows, error) {

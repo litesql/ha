@@ -278,9 +278,13 @@ func run() error {
 		return fmt.Errorf("--concurrent-queries must be at least 1")
 	}
 
-	dsnList := make([]string, 0)
+	type dsnEntry struct {
+		dsn         string
+		preloadFile string
+	}
+	dsnList := make([]dsnEntry, 0)
 	seenDBIDs := make(map[string]struct{})
-	addDSN := func(dsn string) {
+	addDSN := func(dsn, preloadFile string) {
 		id := sqlite.IdFromDSN(dsn)
 		if id != "" {
 			if _, exists := seenDBIDs[id]; exists {
@@ -288,17 +292,40 @@ func run() error {
 			}
 			seenDBIDs[id] = struct{}{}
 		}
-		dsnList = append(dsnList, dsn)
+		dsnList = append(dsnList, dsnEntry{dsn: dsn, preloadFile: preloadFile})
 	}
 	dsnParams := *dbParams
-	dsnPrefix := "file:"
 	if *memDB {
 		dsnParams = "vfs=memdb"
-		dsnPrefix = "file:/"
 	}
+	buildEntryDSN := func(rawTarget string) (string, string) {
+		trimmed := strings.TrimPrefix(strings.TrimSpace(rawTarget), "file:")
+		pathPart, queryPart, hasQuery := strings.Cut(trimmed, "?")
+		params := dsnParams
+		if hasQuery {
+			params = queryPart
+		}
+		if *memDB {
+			id := sqlite.IdFromDSN(pathPart)
+			if id == "" {
+				id = "ha.db"
+			}
+			if params == "" {
+				params = "vfs=memdb"
+			} else if !strings.Contains(params, "vfs=memdb") {
+				params += "&vfs=memdb"
+			}
+			return fmt.Sprintf("file:/%s?%s", id, params), pathPart
+		}
+		if params != "" {
+			return fmt.Sprintf("file:%s?%s", pathPart, params), ""
+		}
+		return fmt.Sprintf("file:%s", pathPart), ""
+	}
+
 	patterns := flagSet.GetArgs()
 	if *createDatabaseDir != "" {
-		err := os.MkdirAll(*createDatabaseDir, os.ModePerm)
+		err := os.MkdirAll(*createDatabaseDir, 0o750)
 		if err != nil {
 			return fmt.Errorf("failed to create database directory: %w", err)
 		}
@@ -307,8 +334,8 @@ func run() error {
 				return err
 			}
 			if !info.IsDir() && isSQLiteFile(path) {
-				dsn := fmt.Sprintf("%s%s?%s", dsnPrefix, path, dsnParams)
-				addDSN(dsn)
+				dsn, preload := buildEntryDSN(path)
+				addDSN(dsn, preload)
 			}
 			return nil
 		})
@@ -317,25 +344,31 @@ func run() error {
 		}
 	}
 	for _, pattern := range patterns {
-		matches, err := filepath.Glob(pattern)
-		if err != nil {
-			return fmt.Errorf("invalid pattern %q: %w", pattern, err)
+		hasGlobMeta := strings.ContainsAny(pattern, "*?[") && !strings.Contains(pattern, "?")
+		if strings.Contains(pattern, "*") {
+			hasGlobMeta = true
+		}
+		var matches []string
+		if !strings.HasPrefix(pattern, "file:") && !strings.Contains(pattern, "?") {
+			var err error
+			matches, err = filepath.Glob(pattern)
+			if err != nil {
+				return fmt.Errorf("invalid pattern %q: %w", pattern, err)
+			}
 		}
 
 		for _, file := range matches {
-			dsn := fmt.Sprintf("%s%s?%s", dsnPrefix, file, dsnParams)
-			addDSN(dsn)
+			dsn, preload := buildEntryDSN(file)
+			addDSN(dsn, preload)
 		}
-		if len(matches) == 0 && !strings.Contains(pattern, "*") {
-			dsn := fmt.Sprintf("%s%s", dsnPrefix, strings.TrimPrefix(pattern, "file:"))
-			if !strings.Contains(dsn, "?") {
-				dsn = fmt.Sprintf("%s?%s", dsn, dsnParams)
-			}
-			addDSN(dsn)
+		if len(matches) == 0 && !hasGlobMeta {
+			dsn, preload := buildEntryDSN(pattern)
+			addDSN(dsn, preload)
 		}
 	}
 	if len(dsnList) == 0 {
-		addDSN(fmt.Sprintf("%s%s?%s", dsnPrefix, filepath.Join(*createDatabaseDir, "ha.db"), dsnParams))
+		dsn, preload := buildEntryDSN(filepath.Join(*createDatabaseDir, "ha.db"))
+		addDSN(dsn, preload)
 	}
 
 	opts := []ha.Option{
@@ -349,11 +382,22 @@ func run() error {
 		ha.WithSnapshotInterval(*snapshotInterval),
 		ha.WithGrpcInsecure(*grpcInsecure),
 	}
+	if *token != "" {
+		opts = append(opts, ha.WithGrpcToken(*token))
+	}
 	if *disableDDLSync {
 		opts = append(opts, ha.WithDisableDDLSync())
 	}
+	var extList []string
 	if extensions != nil && *extensions != "" {
-		opts = append(opts, ha.WithExtensions(strings.Split(*extensions, ",")...))
+		for _, ext := range strings.Split(*extensions, ",") {
+			if trimmed := strings.TrimSpace(ext); trimmed != "" {
+				extList = append(extList, trimmed)
+			}
+		}
+		if len(extList) > 0 {
+			opts = append(opts, ha.WithExtensions(extList...))
+		}
 	}
 	if *natsPort > 0 || *natsConfig != "" {
 		opts = append(opts, ha.WithEmbeddedNatsConfig(&ha.EmbeddedNatsConfig{
@@ -454,17 +498,34 @@ func run() error {
 		}
 	}
 
-	for _, dsn := range dsnList {
-		err := sqlite.Load(ctx, dsn, sqlite.LoadConfig{
-			MemDB:              *memDB,
-			FromLatestSnapshot: *fromLatestSnapshot,
-			DeliverPolicy:      *replicationPolicy,
-			MaxConns:           *concurrentQueries,
-			ProxiedDBConfig:    proxyCfg,
-			Options:            opts,
-		})
+	if *token != "" && (*natsPort > 0 || *natsConfig != "") && *natsUser == "" && *natsPass == "" && *natsConfig == "" {
+		slog.Warn("--token is configured, but embedded NATS server has no authentication (--nats-user/--nats-pass)", "nats_port", *natsPort)
+	}
+	if *mysqlPort > 0 && *mysqlPass == "" {
+		slog.Warn("MySQL wire server is enabled with an empty password (--mysql-pass)", "port", *mysqlPort)
+	}
+	if *pgPort > 0 && *pgUser == "ha" && *pgPass == "ha" {
+		slog.Warn("PostgreSQL wire server is using default credentials (ha/ha); configure --pg-user and --pg-pass in production", "port", *pgPort)
+	}
+
+	baseLoadCfg := sqlite.LoadConfig{
+		Dir:                *createDatabaseDir,
+		MemDB:              *memDB,
+		DefaultDSNParams:   dsnParams,
+		FromLatestSnapshot: *fromLatestSnapshot,
+		DeliverPolicy:      *replicationPolicy,
+		MaxConns:           *concurrentQueries,
+		Extensions:         extList,
+		ProxiedDBConfig:    proxyCfg,
+		Options:            opts,
+	}
+
+	for _, entry := range dsnList {
+		cfg := baseLoadCfg
+		cfg.PreloadFile = entry.preloadFile
+		err := sqlite.Load(ctx, entry.dsn, cfg)
 		if err != nil {
-			return fmt.Errorf("failed to load database %q: %w", dsn, err)
+			return fmt.Errorf("failed to load database %q: %w", sqlite.RedactDSN(entry.dsn), err)
 		}
 	}
 
@@ -483,8 +544,7 @@ func run() error {
 	})
 	mux.HandleFunc("GET /readyz", hahttp.ReadyHandler)
 	mux.HandleFunc("GET /databases", hahttp.DatabasesHandler)
-	mux.HandleFunc("POST /databases", hahttp.CreateDatabaseHandler(*createDatabaseDir,
-		*memDB, dsnParams, *fromLatestSnapshot, *replicationPolicy, *concurrentQueries, proxyCfg, opts...))
+	mux.HandleFunc("POST /databases", hahttp.CreateDatabaseHandler(baseLoadCfg))
 	mux.HandleFunc("DELETE /databases/{id}", hahttp.DropDatabaseHandler())
 
 	mux.HandleFunc("POST /databases/{id}", hahttp.QueryHandler)
@@ -535,16 +595,7 @@ func run() error {
 			}
 			return db, true
 		},
-		CreateDatabaseOptions: sqlite.LoadConfig{
-			Dir:                *createDatabaseDir,
-			MemDB:              *memDB,
-			DefaultDSNParams:   dsnParams,
-			FromLatestSnapshot: *fromLatestSnapshot,
-			DeliverPolicy:      *replicationPolicy,
-			MaxConns:           *concurrentQueries,
-			ProxiedDBConfig:    proxyCfg,
-			Options:            opts,
-		},
+		CreateDatabaseOptions: baseLoadCfg,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to create MySQL server: %w", err)
@@ -557,20 +608,11 @@ func run() error {
 	}
 
 	pgServer, err := postgresql.NewServer(postgresql.Config{
-		User:    *pgUser,
-		Pass:    *pgPass,
-		TLSCert: *pgCert,
-		TLSKey:  *pgKey,
-		CreateOpts: sqlite.LoadConfig{
-			Dir:                *createDatabaseDir,
-			MemDB:              *memDB,
-			DefaultDSNParams:   dsnParams,
-			FromLatestSnapshot: *fromLatestSnapshot,
-			DeliverPolicy:      *replicationPolicy,
-			MaxConns:           *concurrentQueries,
-			ProxiedDBConfig:    proxyCfg,
-			Options:            opts,
-		},
+		User:       *pgUser,
+		Pass:       *pgPass,
+		TLSCert:    *pgCert,
+		TLSKey:     *pgKey,
+		CreateOpts: baseLoadCfg,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to create PostgreSQL server: %w", err)
@@ -683,17 +725,27 @@ func initObservability(ctx context.Context, nodeName string, level slog.Level, e
 }
 
 func isSQLiteFile(path string) bool {
+	if strings.HasSuffix(path, "_history.db") {
+		return false
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return false
 	}
 	defer f.Close()
 
-	header := make([]byte, 16)
-	_, err = f.Read(header)
+	header := make([]byte, 32)
+	n, err := f.Read(header)
 	if err != nil {
 		return false
 	}
 
-	return string(header) == "SQLite format 3\x00"
+	if n >= 16 && string(header[:16]) == "SQLite format 3\x00" {
+		return true
+	}
+	// HC-Tree databases start with "Hctree database version 00000001"
+	if n >= 32 && strings.HasPrefix(string(header[:32]), "Hctree database version ") {
+		return true
+	}
+	return false
 }

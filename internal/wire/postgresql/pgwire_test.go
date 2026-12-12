@@ -545,4 +545,30 @@ func TestCreateAndDropDatabaseWithLeadingWhitespace(t *testing.T) {
 	if _, err := conn.Exec(ctx, "\n  DROP DATABASE pg_dynamic;"); err != nil {
 		t.Fatalf("DROP DATABASE without .db and with leading whitespace failed: %v", err)
 	}
+
+	// Verify non-parameterized prepared INSERT does not execute on Parse and executes on each Execute
+	if _, err := conn.Exec(ctx, "CREATE TABLE pg_prep_noargs(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)"); err != nil {
+		t.Fatalf("create pg_prep_noargs: %v", err)
+	}
+	if _, err := conn.Prepare(ctx, "ins_noargs", "INSERT INTO pg_prep_noargs(v) VALUES ('tick')"); err != nil {
+		t.Fatalf("prepare ins_noargs: %v", err)
+	}
+	var cnt string
+	if err := conn.QueryRow(ctx, "SELECT count(*) FROM pg_prep_noargs").Scan(&cnt); err != nil {
+		t.Fatalf("count after Prepare: %v", err)
+	}
+	if cnt != "0" {
+		t.Fatalf("expected 0 rows after Prepare (before Execute), got %q", cnt)
+	}
+	for range 3 {
+		if _, err := conn.Exec(ctx, "ins_noargs"); err != nil {
+			t.Fatalf("execute ins_noargs: %v", err)
+		}
+	}
+	if err := conn.QueryRow(ctx, "SELECT count(*) FROM pg_prep_noargs").Scan(&cnt); err != nil {
+		t.Fatalf("count after 3 Executes: %v", err)
+	}
+	if cnt != "3" {
+		t.Fatalf("expected 3 rows after 3 Executes, got %q", cnt)
+	}
 }

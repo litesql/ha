@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -29,6 +30,9 @@ func (t *mysqlPositionTracker) ReplicaPosition(ctx context.Context) (uint64, err
 	var positionJson string
 	err := t.replicaDB.QueryRowContext(ha.ContextLocalDB(ctx, true), "SELECT position FROM ha_proxied_tracker WHERE rowid = 1").Scan(&positionJson)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, nil
+		}
 		return 0, err
 	}
 	var position mysql.Position

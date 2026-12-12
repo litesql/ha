@@ -35,6 +35,9 @@ var (
 	reSetDatabase    = regexp.MustCompile(`(?i)^SET\s+DATABASE\s*(=|TO)\s*([^;\s]+)`)
 	reCreateDatabase = regexp.MustCompile(`(?i)^CREATE\s+DATABASE\s+([^;\s]+)`)
 	reDropDatabase   = regexp.MustCompile(`(?i)^DROP\s+DATABASE\s+([^;\s]+)`)
+	reExit           = regexp.MustCompile(`(?i)^EXIT(?:\s*;.*|\s*)$`)
+	reShowDatabases  = regexp.MustCompile(`(?i)^SHOW\s+DATABASES(?:\s*;.*|\s*)$`)
+	reUnsetDatabase  = regexp.MustCompile(`(?i)^UNSET\s+DATABASE(?:\s*;.*|\s*)$`)
 )
 
 var (
@@ -129,21 +132,28 @@ func Start(remote string, token string, enableOtel bool) {
 			}
 			continue
 		}
-		command += line
-		command = strings.TrimSpace(command)
-		if !strings.HasSuffix(command, ";") {
-			command += "\n"
+		trimmedLine := strings.TrimSpace(line)
+		if trimmedLine == "" && command == "" {
 			continue
 		}
+		if command != "" {
+			command += "\n"
+		}
+		command += line
+		trimmedCmd := strings.TrimSpace(command)
+		if !strings.HasSuffix(trimmedCmd, ";") {
+			continue
+		}
+		command = trimmedCmd
 
 		m.AddHistoryEntry(command)
 		history.SaveHistory(m.GetHistory(), historyPath)
 
-		if strings.HasPrefix(strings.ToUpper(command), "EXIT") {
+		if reExit.MatchString(command) {
 			return
 		}
 
-		if strings.HasPrefix(strings.ToUpper(command), "SHOW DATABASES") {
+		if reShowDatabases.MatchString(command) {
 			command = ""
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			resp, err := client.ReplicationIDs(ctx, &sqlv1.ReplicationIDsRequest{})
@@ -202,7 +212,7 @@ func Start(remote string, token string, enableOtel bool) {
 			continue
 		}
 
-		if strings.HasPrefix(strings.ToUpper(command), "UNSET DATABASE") {
+		if reUnsetDatabase.MatchString(command) {
 			replicationID = ""
 			command = ""
 			continue

@@ -71,4 +71,17 @@ func TestHandlersNotFoundAndReady(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("download sets safe quoted Content-Disposition filename", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/databases/http_test.db", nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d: %s", rec.Code, rec.Body.String())
+		}
+		disp := rec.Header().Get("Content-Disposition")
+		if !strings.HasPrefix(disp, `attachment; filename="`) || !strings.HasSuffix(disp, `_ha.db"`) || strings.Contains(disp, ":") {
+			t.Fatalf("unexpected Content-Disposition header: %q", disp)
+		}
+	})
 }

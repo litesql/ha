@@ -2,4 +2,9 @@
 
 set -e
 
-exec /app/ha ${HA_ARGS} "$@"
+if [ -n "${HA_ARGS}" ]; then
+	# shellcheck disable=SC2086
+	exec /app/ha ${HA_ARGS} "$@"
+fi
+
+exec /app/ha "$@"

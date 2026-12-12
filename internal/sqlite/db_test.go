@@ -6,6 +6,9 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -54,11 +57,11 @@ func (d transactionRetryConnector) Connect(context.Context) (driver.Conn, error)
 	return transactionRetryConn{state: d.state}, nil
 }
 
-func (transactionRetryConnector) Driver() driver.Driver {
-	return transactionRetryDriver{}
+func (c transactionRetryConnector) Driver() driver.Driver {
+	return c.state
 }
 
-func (d transactionRetryDriver) Open(string) (driver.Conn, error) {
+func (d *transactionRetryDriver) Open(string) (driver.Conn, error) {
 	return nil, errors.New("unexpected Open call")
 }
 
@@ -412,6 +415,42 @@ func TestDeserializeInMemoryDB(t *testing.T) {
 	if len(res.Rows) == 0 {
 		t.Fatal("expected tables in deserialized example.db")
 	}
+
+	// Verify all pooled connections share the restored in-memory database and can grow dynamically.
+	conns := make([]*sql.Conn, 4)
+	for i := range conns {
+		c, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatalf("conn %d: %v", i, err)
+		}
+		defer c.Close()
+		conns[i] = c
+	}
+	for i, c := range conns {
+		var tblCount int
+		if err := c.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table'").Scan(&tblCount); err != nil {
+			t.Fatalf("conn %d query schema failed: %v", i, err)
+		}
+		if tblCount == 0 {
+			t.Fatalf("conn %d saw 0 tables in shared memdb", i)
+		}
+	}
+	if _, err := conns[0].ExecContext(ctx, "CREATE TABLE mem_growth (id INTEGER PRIMARY KEY, payload TEXT)"); err != nil {
+		t.Fatalf("create table in memdb: %v", err)
+	}
+	bigPayload := strings.Repeat("Z", 8192)
+	for i := range 64 {
+		if _, err := conns[i%len(conns)].ExecContext(ctx, "INSERT INTO mem_growth (payload) VALUES (?)", bigPayload); err != nil {
+			t.Fatalf("insert %d into memdb failed: %v", i, err)
+		}
+	}
+	var growthCount int
+	if err := conns[len(conns)-1].QueryRowContext(ctx, "SELECT COUNT(*) FROM mem_growth").Scan(&growthCount); err != nil {
+		t.Fatalf("count mem_growth: %v", err)
+	}
+	if growthCount != 64 {
+		t.Fatalf("want 64 rows across pooled connections, got %d", growthCount)
+	}
 }
 
 func TestGetArgsNamedWithDollarPrefixAndEmptyKey(t *testing.T) {
@@ -543,5 +582,147 @@ func TestMysqlPositionTrackerReplicaPositionErrorHandling(t *testing.T) {
 	}
 	if pos != 42 {
 		t.Fatalf("want pos 42, got %d", pos)
+	}
+}
+
+func TestExecSingleWriteRetriesBusyForMultiwriter(t *testing.T) {
+	state := &transactionRetryDriver{failOnce: true}
+	db := sql.OpenDB(transactionRetryConnector{state: state})
+	defer db.Close()
+	registerTransactionRetryDB(t, db, true)
+
+	resp, err := Exec(context.Background(), db, "UPDATE items SET name = 'ok' WHERE id = 1", nil)
+	if err != nil {
+		t.Fatalf("single Exec write should succeed after retry on multiwriter/hctree: %v", err)
+	}
+	if resp.RowsAffected != 1 {
+		t.Fatalf("expected 1 row affected, got %d", resp.RowsAffected)
+	}
+	if state.begins != 2 || state.execs != 2 || state.commits != 1 {
+		t.Fatalf("unexpected attempts: begins=%d execs=%d commits=%d", state.begins, state.execs, state.commits)
+	}
+}
+
+func TestRemoveDatabaseFilesCleansSidecars(t *testing.T) {
+	dir := t.TempDir()
+	dbFile := filepath.Join(dir, "app.db")
+	sidecars := []string{
+		dbFile,
+		dbFile + "-wal",
+		dbFile + "-shm",
+		dbFile + "-pagemap",
+		dbFile + "-1",
+		dbFile + "-2",
+		dbFile + "-127",
+		dbFile + "-log-0",
+		dbFile + "-log-1",
+		dbFile + "-mw",
+		dbFile + "-mw-seg001",
+		filepath.Join(dir, "app_history.db"),
+		filepath.Join(dir, "app_history.db-wal"),
+	}
+	for _, f := range sidecars {
+		if err := os.WriteFile(f, []byte("data"), 0o600); err != nil {
+			t.Fatalf("create %s: %v", f, err)
+		}
+	}
+	keepFiles := []string{
+		filepath.Join(dir, "other.db"),
+		dbFile + "-1.db",
+	}
+	for _, keepFile := range keepFiles {
+		if err := os.WriteFile(keepFile, []byte("keep"), 0o600); err != nil {
+			t.Fatalf("create keepFile %s: %v", keepFile, err)
+		}
+	}
+
+	if err := RemoveDatabaseFiles(dbFile); err != nil {
+		t.Fatalf("RemoveDatabaseFiles failed: %v", err)
+	}
+	for _, f := range sidecars {
+		if _, err := os.Stat(f); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected %s to be removed, stat err=%v", f, err)
+		}
+	}
+	for _, keepFile := range keepFiles {
+		if _, err := os.Stat(keepFile); err != nil {
+			t.Fatalf("expected unrelated file %s to remain: %v", keepFile, err)
+		}
+	}
+}
+
+func TestRedactDSN(t *testing.T) {
+	cases := []struct {
+		in       string
+		notInOut string
+	}{
+		{"postgres://admin:s3cr3tPass@db.internal:5432/prod", "s3cr3tPass"},
+		{"root:mySqlPass123@tcp(127.0.0.1:3306)/mydb", "mySqlPass123"},
+		{"file:/data/app.db?grpcToken=tok_live_999&_journal=WAL", "tok_live_999"},
+	}
+	for _, tc := range cases {
+		got := RedactDSN(tc.in)
+		if strings.Contains(got, tc.notInOut) {
+			t.Fatalf("RedactDSN(%q) leaked secret in %q", tc.in, got)
+		}
+	}
+}
+
+func TestApplyProxiedChangeRejectsMismatchedSlices(t *testing.T) {
+	ctx := context.Background()
+	if err := Load(ctx, "file:/mismatch_test.db?vfs=memdb", LoadConfig{MemDB: true, MaxConns: 2}); err != nil {
+		t.Fatalf("load memdb: %v", err)
+	}
+	defer Drop(ctx, "mismatch_test.db")
+	db, _ := DB("mismatch_test.db")
+	_, _ = db.ExecContext(ctx, "CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
+
+	badChanges := []proxiedChange{
+		{Kind: "INSERT", Table: "t", ColumnNames: []string{"id", "v"}, ColumnValues: []any{1}},
+		{Kind: "UPDATE", Table: "t", ColumnNames: []string{"id", "v"}, ColumnValues: []any{1, "a"}, OldKeyNames: []string{"id", "v"}, OldKeyValues: []any{1}},
+		{Kind: "DELETE", Table: "t", ColumnNames: []string{"id", "v"}, ColumnValues: []any{1}},
+	}
+	for _, ch := range badChanges {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		if err := applyProxiedChange(ctx, tx, ch); err == nil {
+			t.Fatalf("expected error for mismatched %s slices, got nil", ch.Kind)
+		}
+		_ = tx.Rollback()
+	}
+}
+
+func TestPgPositionTrackerEmptyAndValidLSN(t *testing.T) {
+	ctx := context.Background()
+	if err := Load(ctx, "file:/pg_tracker_test.db?vfs=memdb", LoadConfig{MemDB: true, MaxConns: 2}); err != nil {
+		t.Fatalf("load memdb: %v", err)
+	}
+	defer Drop(ctx, "pg_tracker_test.db")
+	db, _ := DB("pg_tracker_test.db")
+	if _, err := db.ExecContext(ctx, positionTrackerCreateStatement); err != nil {
+		t.Fatalf("create tracker table: %v", err)
+	}
+
+	tracker := &pgPositionTracker{replicaDB: db}
+	pos, err := tracker.ReplicaPosition(ctx)
+	if err != nil || pos != 0 {
+		t.Fatalf("expected (0, nil) on empty tracker, got (%d, %v)", pos, err)
+	}
+
+	if _, err := db.ExecContext(ctx, "REPLACE INTO ha_proxied_tracker(rowid, position, server_time) VALUES (1, '0/16B3748', '')"); err != nil {
+		t.Fatalf("insert lsn: %v", err)
+	}
+	pos, err = tracker.ReplicaPosition(ctx)
+	if err != nil || pos == 0 {
+		t.Fatalf("expected parsed non-zero LSN, got (%d, %v)", pos, err)
+	}
+}
+
+func TestGetArgsQuestionMarkPositional(t *testing.T) {
+	args := getArgs(map[string]any{"?2": "second", "?1": "first"})
+	if len(args) != 2 || args[0] != "first" || args[1] != "second" {
+		t.Fatalf("unexpected ?N positional args: %#v", args)
 	}
 }
