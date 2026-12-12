@@ -273,6 +273,16 @@ func HistoryHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type downloadTrackingWriter struct {
+	http.ResponseWriter
+	wrote bool
+}
+
+func (dw *downloadTrackingWriter) Write(p []byte) (int, error) {
+	dw.wrote = true
+	return dw.ResponseWriter.Write(p)
+}
+
 func DownloadHandler(w http.ResponseWriter, r *http.Request) {
 	dbID := r.PathValue("id")
 	db, err := sqlite.DB(dbID)
@@ -283,10 +293,15 @@ func DownloadHandler(w http.ResponseWriter, r *http.Request) {
 	filename := fmt.Sprintf("%s_ha.db", time.Now().UTC().Format("2006-01-02T15-04-05Z"))
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
 	w.Header().Set("Content-Type", "application/octet-stream")
-	err = sqlite.Backup(r.Context(), db, w)
+	dw := &downloadTrackingWriter{ResponseWriter: w}
+	err = sqlite.Backup(r.Context(), db, dw)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+		if !dw.wrote {
+			w.Header().Del("Content-Disposition")
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		slog.ErrorContext(r.Context(), "download database stream interrupted", "error", err)
 	}
 }
 

@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -8,9 +9,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+
+	"github.com/litesql/go-ha"
 )
 
 type transactionRetryDriver struct {
@@ -724,5 +729,230 @@ func TestGetArgsQuestionMarkPositional(t *testing.T) {
 	args := getArgs(map[string]any{"?2": "second", "?1": "first"})
 	if len(args) != 2 || args[0] != "first" || args[1] != "second" {
 		t.Fatalf("unexpected ?N positional args: %#v", args)
+	}
+}
+
+type recordingPublisher struct {
+	mu         sync.Mutex
+	seq        uint64
+	changeSets []*ha.ChangeSet
+}
+
+func (p *recordingPublisher) Publish(_ context.Context, cs *ha.ChangeSet) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.seq++
+	clone := *cs
+	clone.Changes = append([]ha.Change(nil), cs.Changes...)
+	p.changeSets = append(p.changeSets, &clone)
+	return nil
+}
+
+func (p *recordingPublisher) Sequence() uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.seq
+}
+
+func (p *recordingPublisher) snapshot() []*ha.ChangeSet {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]*ha.ChangeSet, len(p.changeSets))
+	copy(out, p.changeSets)
+	return out
+}
+
+func TestBackupHCTreeDatabase(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("hctree is only supported on POSIX platforms")
+	}
+
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "hct_backup.db")
+	pub := &recordingPublisher{}
+
+	// Use MaxConns: 1 first to ensure the pooled connection used by VACUUM INTO
+	// does not emit CDC changesets during backup and cleanly re-enables hooks afterwards.
+	err := Load(ctx, "file:"+dbPath+"?hctree=1&_txlock=concurrent&_timeout=5000", LoadConfig{
+		MaxConns: 1,
+		Options: []ha.Option{
+			ha.WithReplicationPublisher(pub),
+		},
+	})
+	if err != nil {
+		t.Fatalf("failed to load hctree database: %v", err)
+	}
+	defer Shutdown()
+
+	if _, err := os.Stat(dbPath + "-pagemap"); err != nil {
+		t.Fatalf("expected hctree pagemap sidecar file to exist: %v", err)
+	}
+
+	db, err := DB("hct_backup.db")
+	if err != nil {
+		t.Fatalf("failed to get hctree db: %v", err)
+	}
+	if !isHCTreeDB(ctx, db) {
+		t.Fatal("expected isHCTreeDB to return true for hctree=1 database")
+	}
+
+	setupSQL := []string{
+		"CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, score INT)",
+		"CREATE INDEX idx_items_name ON items(name)",
+		"CREATE TABLE kv (k TEXT PRIMARY KEY, v BLOB) WITHOUT ROWID",
+		"CREATE VIEW high_scores AS SELECT id, name FROM items WHERE score >= 50",
+		"PRAGMA user_version = 77",
+	}
+	for _, stmt := range setupSQL {
+		if _, err := Exec(ctx, db, stmt, nil); err != nil {
+			t.Fatalf("setup %q failed: %v", stmt, err)
+		}
+	}
+	for i := 1; i <= 25; i++ {
+		if _, err := Exec(ctx, db, "INSERT INTO items (id, name, score) VALUES ($1, $2, $3)", map[string]any{
+			"$1": i * 10,
+			"$2": fmt.Sprintf("item-%02d", i),
+			"$3": i * 4,
+		}); err != nil {
+			t.Fatalf("insert item %d failed: %v", i, err)
+		}
+		if _, err := Exec(ctx, db, "INSERT INTO kv (k, v) VALUES ($1, $2)", map[string]any{
+			"$1": fmt.Sprintf("k-%02d", i),
+			"$2": []byte(fmt.Sprintf("val-%02d", i)),
+		}); err != nil {
+			t.Fatalf("insert kv %d failed: %v", i, err)
+		}
+	}
+
+	beforeBackupPubs := len(pub.snapshot())
+
+	var buf bytes.Buffer
+	if err := Backup(ctx, db, &buf); err != nil {
+		t.Fatalf("Backup of hctree database failed: %v", err)
+	}
+	data := buf.Bytes()
+	const sqliteHeader = "SQLite format 3\x00"
+	if len(data) < len(sqliteHeader) || string(data[:len(sqliteHeader)]) != sqliteHeader {
+		t.Fatalf("expected downloaded database to have standard SQLite header, got %d bytes", len(data))
+	}
+
+	// Verify no leftover temp directories remain in dir.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("readdir: %v", err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "ha-vacuum-") {
+			t.Fatalf("unexpected leftover temp backup dir: %s", entry.Name())
+		}
+	}
+
+	// Verify hooks were disabled during VACUUM INTO and re-enabled afterwards on the same connection.
+	if got := len(pub.snapshot()); got != beforeBackupPubs {
+		t.Fatalf("expected no replication changesets during Backup, before=%d after=%d", beforeBackupPubs, got)
+	}
+	if _, err := Exec(ctx, db, "INSERT INTO items (id, name, score) VALUES (999, 'after-backup', 100)", nil); err != nil {
+		t.Fatalf("insert after backup failed: %v", err)
+	}
+	afterInsertPubs := pub.snapshot()
+	if len(afterInsertPubs) != beforeBackupPubs+1 {
+		t.Fatalf("expected exactly 1 changeset after post-backup insert, got %d (was %d)", len(afterInsertPubs), beforeBackupPubs)
+	}
+	if len(afterInsertPubs[beforeBackupPubs].Changes) != 1 {
+		t.Fatalf("expected 1 row change in post-backup changeset, got %d", len(afterInsertPubs[beforeBackupPubs].Changes))
+	}
+
+	// Verify the exported SQLite database passes integrity_check and preserves schema, data, views, and user_version.
+	exportedPath := filepath.Join(dir, "exported_stock.db")
+	if err := os.WriteFile(exportedPath, data, 0o600); err != nil {
+		t.Fatalf("write exported db: %v", err)
+	}
+	if err := Load(ctx, "file:"+exportedPath, LoadConfig{MaxConns: 2}); err != nil {
+		t.Fatalf("failed to load exported SQLite database: %v", err)
+	}
+	exportedDB, err := DB("exported_stock.db")
+	if err != nil {
+		t.Fatalf("get exported_stock.db: %v", err)
+	}
+	if isHCTreeDB(ctx, exportedDB) {
+		t.Fatal("expected exported backup database to be standard SQLite, not hctree")
+	}
+	var integrity string
+	if err := exportedDB.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&integrity); err != nil {
+		t.Fatalf("integrity_check failed: %v", err)
+	}
+	if integrity != "ok" {
+		t.Fatalf("expected integrity_check 'ok', got %q", integrity)
+	}
+	var itemCount, kvCount, viewCount, userVer int
+	if err := exportedDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM items").Scan(&itemCount); err != nil || itemCount != 25 {
+		t.Fatalf("expected 25 items in backup, got %d (err=%v)", itemCount, err)
+	}
+	if err := exportedDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM kv").Scan(&kvCount); err != nil || kvCount != 25 {
+		t.Fatalf("expected 25 kv rows in backup, got %d (err=%v)", kvCount, err)
+	}
+	if err := exportedDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM high_scores").Scan(&viewCount); err != nil || viewCount != 13 {
+		t.Fatalf("expected 13 rows in high_scores view, got %d (err=%v)", viewCount, err)
+	}
+	if err := exportedDB.QueryRowContext(ctx, "PRAGMA user_version").Scan(&userVer); err != nil || userVer != 77 {
+		t.Fatalf("expected user_version 77, got %d (err=%v)", userVer, err)
+	}
+
+	// Reopen the existing HC-Tree database WITHOUT hctree=1 in the DSN and test concurrent writes + Backup.
+	Shutdown()
+	if err := Load(ctx, "file:"+dbPath+"?_txlock=concurrent&_timeout=5000", LoadConfig{
+		MaxConns: 16,
+	}); err != nil {
+		t.Fatalf("reopen existing hctree db without hctree=1 param failed: %v", err)
+	}
+	reopenedDB, err := DB("hct_backup.db")
+	if err != nil {
+		t.Fatalf("get reopened hct_backup.db: %v", err)
+	}
+	if !isHCTreeDB(ctx, reopenedDB) {
+		t.Fatal("expected reopened existing hctree database to be detected as hctree")
+	}
+
+	var stopWriters atomic.Bool
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for w := range 4 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for iter := 0; !stopWriters.Load(); iter++ {
+				id := 10_000 + worker*10_000 + iter
+				_, wErr := Exec(ctx, reopenedDB, "INSERT INTO items (id, name, score) VALUES ($1, $2, $3)", map[string]any{
+					"$1": id,
+					"$2": "concurrent",
+					"$3": worker,
+				})
+				if wErr != nil {
+					errCh <- wErr
+					return
+				}
+			}
+		}(w)
+	}
+
+	for range 3 {
+		var concurrentBuf bytes.Buffer
+		if err := Backup(ctx, reopenedDB, &concurrentBuf); err != nil {
+			stopWriters.Store(true)
+			wg.Wait()
+			t.Fatalf("concurrent Backup on hctree failed: %v", err)
+		}
+		if !bytes.HasPrefix(concurrentBuf.Bytes(), []byte(sqliteHeader)) {
+			stopWriters.Store(true)
+			wg.Wait()
+			t.Fatal("concurrent Backup output missing SQLite header")
+		}
+	}
+	stopWriters.Store(true)
+	wg.Wait()
+	close(errCh)
+	for wErr := range errCh {
+		t.Fatalf("concurrent writer failed during Backup: %v", wErr)
 	}
 }

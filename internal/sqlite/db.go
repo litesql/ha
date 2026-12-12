@@ -34,8 +34,10 @@ type connectorDB struct {
 	db          *sql.DB
 	connector   *ha.Connector
 	proxiedDB   *sql.DB
+	filename    string
 	memDB       bool
 	multiwriter bool
+	hctree      bool
 }
 
 type stoppableSubscription interface {
@@ -417,12 +419,19 @@ func Load(ctx context.Context, dsn string, cfg LoadConfig) error {
 		return err
 	}
 
+	var dbFilename string
+	if !cfg.MemDB {
+		dbFilename = rawFilename
+	}
+	hctree := isHCTreeDB(ctx, db)
 	connDB := &connectorDB{
 		db:          db,
 		connector:   connector,
 		proxiedDB:   proxiedDB,
+		filename:    dbFilename,
 		memDB:       cfg.MemDB,
-		multiwriter: isMultiwriterDSN(openDSN),
+		multiwriter: isMultiwriterDSN(openDSN) || hctree,
+		hctree:      hctree,
 	}
 	dbs[id] = connDB
 	if defaultDB {
@@ -517,18 +526,129 @@ func isTransactionalWrite(ctx context.Context, sqlStr string) bool {
 		strings.HasPrefix(upper, "DELETE ")
 }
 
-func isMultiwriterDB(db *sql.DB) bool {
+func lookupConnectorDB(db *sql.DB) *connectorDB {
 	if db == nil {
-		return false
+		return nil
 	}
 	muDBs.RLock()
 	defer muDBs.RUnlock()
 	for _, connDB := range dbs {
 		if connDB != nil && connDB.db == db {
-			return connDB.multiwriter
+			return connDB
 		}
 	}
+	return nil
+}
+
+func isMultiwriterDB(db *sql.DB) bool {
+	if connDB := lookupConnectorDB(db); connDB != nil {
+		return connDB.multiwriter
+	}
 	return false
+}
+
+func isHCTreeDB(ctx context.Context, db *sql.DB) bool {
+	localCtx := ha.ContextLocalDB(ctx, true)
+	conn, err := db.Conn(localCtx)
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	return isHCTreeConn(localCtx, conn)
+}
+
+func isHCTreeConn(ctx context.Context, conn *sql.Conn) bool {
+	var ndbfile string
+	err := conn.QueryRowContext(ha.ContextLocalDB(ctx, true), "PRAGMA main.hct_ndbfile").Scan(&ndbfile)
+	return err == nil && ndbfile != ""
+}
+
+func Backup(ctx context.Context, db *sql.DB, w io.Writer) error {
+	if db == nil {
+		return errors.New("nil database")
+	}
+	if connDB := lookupConnectorDB(db); connDB != nil {
+		if connDB.hctree {
+			return backupVacuumInto(ctx, db, connDB.connector, connDB.filename, w)
+		}
+		return driverBackup(ctx, db, w)
+	}
+	if isHCTreeDB(ctx, db) {
+		return backupVacuumInto(ctx, db, nil, "", w)
+	}
+	return driverBackup(ctx, db, w)
+}
+
+func backupVacuumInto(ctx context.Context, db *sql.DB, connector *ha.Connector, dbFilename string, w io.Writer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	tempBaseDir := ""
+	if dbFilename != "" {
+		dir := filepath.Dir(dbFilename)
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			tempBaseDir = dir
+		}
+	}
+	tmpDir, err := os.MkdirTemp(tempBaseDir, "ha-vacuum-*")
+	if err != nil && tempBaseDir != "" {
+		tmpDir, err = os.MkdirTemp("", "ha-vacuum-*")
+	}
+	if err != nil {
+		return fmt.Errorf("create temporary backup directory: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	destPath, err := runVacuumInto(ctx, db, connector, tmpDir)
+	if err != nil {
+		return err
+	}
+
+	f, err := os.Open(destPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	_, err = io.Copy(w, f)
+	return err
+}
+
+func runVacuumInto(ctx context.Context, db *sql.DB, connector *ha.Connector, tmpDir string) (string, error) {
+	localCtx := ha.ContextLocalDB(ctx, true)
+	srcConn, err := db.Conn(localCtx)
+	if err != nil {
+		return "", err
+	}
+	defer srcConn.Close()
+
+	if connector != nil {
+		if err := connector.DisableHooks(srcConn); err != nil {
+			return "", fmt.Errorf("disable hooks for backup: %w", err)
+		}
+		defer func() {
+			_ = connector.EnableHooks(srcConn)
+		}()
+	}
+
+	const maxBusyRetries = 200
+	for retries := 0; ; retries++ {
+		destPath, err := filepath.Abs(filepath.Join(tmpDir, fmt.Sprintf("backup-%d.db", retries)))
+		if err != nil {
+			return "", err
+		}
+		_, err = srcConn.ExecContext(localCtx, "VACUUM main INTO ?", destPath)
+		if err == nil {
+			return destPath, nil
+		}
+		_ = os.Remove(destPath)
+		if !isSQLiteBusyError(err) || retries >= maxBusyRetries {
+			return "", err
+		}
+		if err := sleepBusyBackoff(ctx, retries); err != nil {
+			return "", err
+		}
+	}
 }
 
 func Exec(ctx context.Context, eq execerQuerier, sqlStr string, params map[string]any) (*Response, error) {
@@ -742,9 +862,14 @@ func Drop(ctx context.Context, id string) (string, error) {
 	}
 	var filename string
 	if !dbConnector.memDB {
-		err := dbConnector.db.QueryRowContext(ctx, "SELECT file FROM pragma_database_list WHERE name = ?", "main").Scan(&filename)
+		var dbFile sql.NullString
+		err := dbConnector.db.QueryRowContext(ha.ContextLocalDB(ctx, true), "SELECT file FROM pragma_database_list WHERE name = ?", "main").Scan(&dbFile)
 		if err != nil {
 			return "", fmt.Errorf("failed to get db filename: %w", err)
+		}
+		filename = dbFile.String
+		if filename == "" {
+			filename = dbConnector.filename
 		}
 	}
 	if proxiedSubscription[id] != nil {

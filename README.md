@@ -295,11 +295,12 @@ Compiling with `CGO_ENABLED=1` removes pure-Go `libc` translation overhead and d
 | **Build / Platform Support** | All platforms (`CGO_ENABLED=0` & `1`) | `CGO_ENABLED=0` on `linux/amd64` & `windows/amd64` only | Linux & macOS (`CGO_ENABLED=0` & `1`; POSIX only) |
 | **Concurrent Writers** | No (serialized write lock) | Yes (page-level MVCC + row rebase) | Yes (row & key-range MVCC) |
 | **Crash / Power-Loss Recovery** | Yes (`-wal` replay) | Yes (`-mw` log replay; `_sync=FULL` group commit) | **No** (unclean OS/process crash can corrupt local DB) |
-| **Online Backups & Snapshots** (`/download`, `--snapshot-interval`) | Yes | Yes (must run on a non-writing connection) | **No** (unsupported; crashes CGO `sqlite3_serialize`) |
+| **Database Download** (`GET /download`, `GET /databases/{id}`) | Yes | Yes (must run on a non-writing connection) | Yes (exports standard SQLite DB via `VACUUM INTO`) |
+| **JetStream Snapshots** (`--snapshot-interval`, `/snapshot`) | Yes | Yes | **No** (unsupported; crashes CGO `sqlite3_serialize`) |
 | **In-Memory Mode (`-m` / `--memory`)** | Yes (`vfs=memdb`) | No (`vfs=memdb` overrides VFS) | No |
 | **Multi-Process File Access** | Yes | Yes (requires `mw_mp=1`) | **No** (single OS process only) |
 | **Standard `sqlite3` File Format** | Yes | Yes (after clean close / compaction) | **No** (`Hctree database` header + `-pagemap` sidecars) |
-| **`VACUUM` Support** | Yes\* | Yes\* | **No** |
+| **`VACUUM` Support** | Yes\* | Yes\* | `VACUUM INTO` only (`VACUUM` is a no-op) |
 | **Synchronous Commit-Hook Replication** | Yes | Unsafe (use `--async-replication` or `2pcPeers`) | Unsafe (use `--async-replication` or `2pcPeers`) |
 
 *\*When `--async-replication` or 2PC is enabled, `VACUUM` must be executed with `?local=true` so HA does not wrap it in a transaction.*
@@ -322,11 +323,11 @@ Compiling with `CGO_ENABLED=1` removes pure-Go `libc` translation overhead and d
 
 #### 3. HC-Tree Limitations
 - **Experimental prototype — no crash or power-loss recovery**: HC-Tree does not maintain a crash-recovery WAL/rollback journal on disk. An OS crash, `SIGKILL`, or power outage can corrupt the local database (`<db>`, `<db>-pagemap`, `<db>-log-*`). Use HC-Tree only when NATS JetStream cluster replication can rebuild or replace a failed node.
-- **Backups and snapshots are unsupported**: SQLite's Online Backup API (`sqlite3_backup_*`) and `sqlite3_serialize()` do **not** work on HC-Tree databases. Do **not** enable `--snapshot-interval` / `--from-latest-snapshot` or call `GET /download` / `POST /snapshot` on `hctree=1` databases (in `CGO_ENABLED=1` builds, invoking `Backup`/`Serialize` on an HC-Tree database causes a `SIGSEGV`).
+- **JetStream snapshots are unsupported (`/download` uses `VACUUM INTO`)**: SQLite's Online Backup API (`sqlite3_backup_*`) and `sqlite3_serialize()` do **not** work on HC-Tree databases. `GET /download` (and `GET /databases/{id}`) exports HC-Tree databases as standard single-file SQLite databases via `VACUUM INTO`, whereas `--snapshot-interval`, `--from-latest-snapshot`, and `POST /snapshot` remain unsupported on `hctree=1` databases (in `CGO_ENABLED=1` builds, invoking `Backup`/`Serialize` on an HC-Tree database causes a `SIGSEGV`).
 - **Creation-time format & mandatory `_txlock=concurrent`**: `hctree=1` only formats a brand-new database file (opening an existing stock SQLite file with `hctree=1` keeps it as stock SQLite). Every HC-Tree DSN must include `_txlock=concurrent` so write transactions execute `BEGIN CONCURRENT`.
 - **Requires `--async-replication` or 2PC for cluster replication**: Same commit-hook ordering constraint as multiwriter on `SQLITE_BUSY_SNAPSHOT` validation failures.
 - **Single-process & POSIX-only**: All connections to an HC-Tree database must reside in the **same OS process** (no external CLI/worker process sharing, and stock `sqlite3` tools cannot read the `Hctree database` file format). Supported on POSIX systems (Linux/macOS) only — not supported on Windows.
-- **SQL & memory constraints**: `VACUUM` does not work, `PRAGMA locking_mode` is a no-op, and `BEGIN EXCLUSIVE` behaves like plain `BEGIN`. A transaction cannot commit while an unfinalized `SELECT` cursor is open on the same connection. Very large transactions that exceed available RAM (e.g., large `CREATE INDEX` builds) are inefficient, and any DDL statement fails validation if another client writes concurrently.
+- **SQL & memory constraints**: In-place `VACUUM` is a no-op (`VACUUM INTO` is supported), `PRAGMA locking_mode` is a no-op, and `BEGIN EXCLUSIVE` behaves like plain `BEGIN`. A transaction cannot commit while an unfinalized `SELECT` cursor is open on the same connection. Very large transactions that exceed available RAM (e.g., large `CREATE INDEX` builds) are inefficient, and any DDL statement fails validation if another client writes concurrently.
 
 ## Usage
 

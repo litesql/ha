@@ -14,7 +14,7 @@ import (
 	moderncsqlite "github.com/litesql/sqlite"
 )
 
-func Backup(ctx context.Context, db *sql.DB, w io.Writer) error {
+func driverBackup(ctx context.Context, db *sql.DB, w io.Writer) error {
 	return sqliteha.Backup(ctx, db, w)
 }
 
