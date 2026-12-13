@@ -956,3 +956,181 @@ func TestBackupHCTreeDatabase(t *testing.T) {
 		t.Fatalf("concurrent writer failed during Backup: %v", wErr)
 	}
 }
+
+func TestConvertStockSQLiteToHCTreeOnLoad(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("hctree is only supported on POSIX platforms")
+	}
+
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "migrated.db")
+
+	// 1. Create and populate a stock SQLite WAL database.
+	if err := Load(ctx, "file:"+dbPath+"?_journal=WAL&_pragma=journal_mode(WAL)", LoadConfig{MaxConns: 2}); err != nil {
+		t.Fatalf("load stock db: %v", err)
+	}
+	stockDB, err := DB("migrated.db")
+	if err != nil {
+		t.Fatalf("get stock db: %v", err)
+	}
+	if isHCTreeDB(ctx, stockDB) {
+		t.Fatal("expected initial database to be stock SQLite, not HC-Tree")
+	}
+	for _, stmt := range []string{
+		"CREATE TABLE accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, balance INT NOT NULL)",
+		"CREATE INDEX idx_accounts_owner ON accounts(owner)",
+		"CREATE TABLE settings (k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID",
+		"CREATE TABLE audit (id INTEGER PRIMARY KEY, msg TEXT)",
+		"CREATE VIEW rich_accounts AS SELECT id, owner FROM accounts WHERE balance >= 500",
+		"CREATE TRIGGER tr_acc_audit AFTER INSERT ON accounts BEGIN INSERT INTO audit(msg) VALUES (NEW.owner); END",
+		"PRAGMA user_version = 88",
+		"INSERT INTO accounts (owner, balance) VALUES ('Ada', 900), ('Grace', 400), ('Linus', 750)",
+		"INSERT INTO settings (k, v) VALUES ('mode', 'prod')",
+	} {
+		if _, err := stockDB.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("stock setup %q failed: %v", stmt, err)
+		}
+	}
+	Shutdown()
+
+	// 2. Reopen the existing stock SQLite file with hctree=1 and custom 1024-byte page_size.
+	dsn := "file:" + dbPath + "?hctree=1&_page_size=1024&_pragma=page_size(1024)&_timeout=5000"
+	if err := Load(ctx, dsn, LoadConfig{MaxConns: 16}); err != nil {
+		t.Fatalf("load and convert stock db to hctree: %v", err)
+	}
+	defer Shutdown()
+
+	if _, err := os.Stat(dbPath + "-pagemap"); err != nil {
+		t.Fatalf("expected -pagemap sidecar after conversion: %v", err)
+	}
+	for _, stale := range []string{dbPath + "-wal", dbPath + "-shm"} {
+		if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected stale WAL sidecar %s to be removed, stat err=%v", stale, err)
+		}
+	}
+	hdr, err := readFileHeader(dbPath, 32)
+	if err != nil {
+		t.Fatalf("read converted header: %v", err)
+	}
+	if !strings.HasPrefix(string(hdr), "Hctree database version ") {
+		t.Fatalf("expected Hctree header, got %q", string(hdr))
+	}
+
+	hctDB, err := DB("migrated.db")
+	if err != nil {
+		t.Fatalf("get converted db: %v", err)
+	}
+	if !isHCTreeDB(ctx, hctDB) {
+		t.Fatal("expected converted database to be detected as HC-Tree")
+	}
+
+	var pageSize, accCount, richCount, auditCount, userVer int
+	var modeVal string
+	if err := hctDB.QueryRowContext(ctx, "PRAGMA page_size").Scan(&pageSize); err != nil || pageSize != 1024 {
+		t.Fatalf("expected page_size 1024, got %d (err=%v)", pageSize, err)
+	}
+	if err := hctDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM accounts").Scan(&accCount); err != nil || accCount != 3 {
+		t.Fatalf("expected 3 accounts, got %d (err=%v)", accCount, err)
+	}
+	if err := hctDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM rich_accounts").Scan(&richCount); err != nil || richCount != 2 {
+		t.Fatalf("expected 2 rich_accounts, got %d (err=%v)", richCount, err)
+	}
+	if err := hctDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM audit").Scan(&auditCount); err != nil || auditCount != 3 {
+		t.Fatalf("expected 3 audit rows, got %d (err=%v)", auditCount, err)
+	}
+	if err := hctDB.QueryRowContext(ctx, "SELECT v FROM settings WHERE k = 'mode'").Scan(&modeVal); err != nil || modeVal != "prod" {
+		t.Fatalf("expected settings mode='prod', got %q (err=%v)", modeVal, err)
+	}
+	if err := hctDB.QueryRowContext(ctx, "PRAGMA user_version").Scan(&userVer); err != nil || userVer != 88 {
+		t.Fatalf("expected user_version 88, got %d (err=%v)", userVer, err)
+	}
+
+	// Verify trigger and concurrent writes work on the converted HC-Tree database.
+	var wg sync.WaitGroup
+	for w := range 4 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := range 5 {
+				if _, err := Exec(ctx, hctDB, "INSERT INTO accounts (owner, balance) VALUES ($1, $2)", map[string]any{
+					"$1": fmt.Sprintf("w%d-%d", worker, i),
+					"$2": 600,
+				}); err != nil {
+					t.Errorf("concurrent insert failed: %v", err)
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	if err := hctDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM audit").Scan(&auditCount); err != nil || auditCount != 23 {
+		t.Fatalf("expected 23 audit rows after concurrent inserts, got %d (err=%v)", auditCount, err)
+	}
+}
+
+func TestPreloadAndEmptyPlaceholderToHCTree(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("hctree is only supported on POSIX platforms")
+	}
+
+	ctx := context.Background()
+	dir := t.TempDir()
+	seedPath := filepath.Join(dir, "seed.db")
+
+	if err := Load(ctx, "file:"+seedPath, LoadConfig{MaxConns: 1}); err != nil {
+		t.Fatalf("create seed db: %v", err)
+	}
+	seedDB, _ := DB("seed.db")
+	if _, err := seedDB.ExecContext(ctx, "CREATE TABLE kv (k INT PRIMARY KEY, v TEXT); INSERT INTO kv VALUES (1, 'seed-one'), (2, 'seed-two');"); err != nil {
+		t.Fatalf("populate seed db: %v", err)
+	}
+	Shutdown()
+
+	// Make seed file read-only to verify read-only fallback during VACUUM INTO conversion.
+	if err := os.Chmod(seedPath, 0o444); err != nil {
+		t.Fatalf("chmod seed: %v", err)
+	}
+
+	destPath := filepath.Join(dir, "preloaded_hct.db")
+	if err := Load(ctx, "file:"+destPath+"?hctree=1", LoadConfig{
+		PreloadFile: seedPath,
+		MaxConns:    4,
+	}); err != nil {
+		t.Fatalf("load preloaded hctree: %v", err)
+	}
+	destDB, err := DB("preloaded_hct.db")
+	if err != nil {
+		t.Fatalf("get preloaded_hct.db: %v", err)
+	}
+	if !isHCTreeDB(ctx, destDB) {
+		t.Fatal("expected preloaded database to be HC-Tree")
+	}
+	var count int
+	if err := destDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM kv").Scan(&count); err != nil || count != 2 {
+		t.Fatalf("expected 2 rows in preloaded hctree db, got %d (err=%v)", count, err)
+	}
+	// Original seed file must remain stock SQLite.
+	seedHdr, err := readFileHeader(seedPath, 16)
+	if err != nil || string(seedHdr) != "SQLite format 3\x00" {
+		t.Fatalf("expected seed.db to remain stock SQLite, got %q (err=%v)", string(seedHdr), err)
+	}
+
+	// Empty 0-byte file opened with hctree=1 should initialize as HC-Tree.
+	emptyPath := filepath.Join(dir, "empty_placeholder.db")
+	if err := os.WriteFile(emptyPath, nil, 0o600); err != nil {
+		t.Fatalf("create empty file: %v", err)
+	}
+	if err := Load(ctx, "file:"+emptyPath+"?hctree=1", LoadConfig{MaxConns: 2}); err != nil {
+		t.Fatalf("load empty placeholder with hctree=1: %v", err)
+	}
+	defer Shutdown()
+	emptyDB, err := DB("empty_placeholder.db")
+	if err != nil {
+		t.Fatalf("get empty_placeholder.db: %v", err)
+	}
+	if !isHCTreeDB(ctx, emptyDB) {
+		t.Fatal("expected 0-byte placeholder opened with hctree=1 to become HC-Tree")
+	}
+}

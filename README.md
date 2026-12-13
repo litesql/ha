@@ -162,7 +162,7 @@ HA supports three SQLite storage/concurrency configurations per database DSN (or
 
 | Workload / Requirement | Recommended Engine | Key Settings & Why |
 |---|---|---|
-| **General purpose, read-heavy, single/low writer concurrency, in-memory (`-m`), or snapshots/backups required** | **WAL** (`CGO_ENABLED=1` preferred) | Add `_txlock=immediate` to avoid read-to-write upgrade deadlocks. Full SQLite compatibility (`GET /download`, `--snapshot-interval`, `VACUUM`, crash recovery, all OS/architectures). |
+| **General purpose, read-heavy, single/low writer concurrency, or in-memory (`-m`)** | **WAL** (`CGO_ENABLED=1` preferred) | Add `_txlock=immediate` to avoid read-to-write upgrade deadlocks. Full SQLite compatibility (`GET /download`, `--snapshot-interval`, `VACUUM`, crash recovery, all OS/architectures). |
 | **Concurrent writers needing on-disk crash durability (`_sync=FULL` / `NORMAL`), low p99 tail latency, and online backups** | **Multiwriter** (`CGO_ENABLED=0` on `linux/amd64` or `windows/amd64`) | Use `vfs=multiwriter&mw_rebase=1&_txlock=immediate` + `--async-replication`. Delivers **up to 26.8x higher throughput** and **~400x lower p99 latency** than WAL under `_sync=FULL` via group commit, and **6x–19x lower p99 latency** under `_sync=NORMAL`. |
 | **Maximum concurrent write & read-modify-write throughput where cluster replication provides durability** | **HC-Tree** (`CGO_ENABLED=1` for peak speed; also `CGO_ENABLED=0` on POSIX) | Pair `hctree=1` with `--async-replication` (`BEGIN CONCURRENT` is used automatically; `_txlock=concurrent` may also be set explicitly). Scales across CPU cores with row/key-range validation (**2.3x–5.9x faster** than WAL across concurrent updates, batch inserts, and `SELECT`+`UPDATE` transactions). |
 
@@ -218,7 +218,7 @@ Useful `multiwriter` URI parameters:
 
 #### 3. HC-Tree (`hctree=1`)
 
-Supported on Linux and macOS in both `CGO_ENABLED=1` builds (official Docker image / `make build` — fastest) and `CGO_ENABLED=0` builds. **`hctree=1` must be present when the database file is first created**; HA's driver automatically runs write transactions and autocommit writes on HC-Tree databases with `BEGIN CONCURRENT` (`_txlock=concurrent` can also be set explicitly):
+Supported on Linux and macOS in both `CGO_ENABLED=1` builds (official Docker image / `make build` — fastest) and `CGO_ENABLED=0` builds. Opening a new file, an existing stock SQLite database, or restoring from `--from-latest-snapshot` with `hctree=1` automatically formats or converts the database to HC-Tree via `VACUUM INTO`, and HA's driver automatically runs write transactions and autocommit writes with `BEGIN CONCURRENT` (`_txlock=concurrent` can also be set explicitly):
 
 ```bash
 # CGO build (recommended for highest throughput) or Docker image
@@ -231,9 +231,15 @@ ha -n node1 \
   "file:db1/app.db"
 ```
 
-Optional HC-Tree tuning pragmas (must be applied on a new database before creating tables):
-- `_pragma=page_size(1024)` (pure-Go) or executing `PRAGMA page_size = 1024;` before initial DDL: Smaller 1 KB pages can reduce page-split contention on small-row high-contention tables.
+Optional HC-Tree tuning pragmas (apply on a new database before creating tables; `page_size` is also honored when converting a stock SQLite database):
+- `_page_size=1024` (`CGO_ENABLED=1`) / `_pragma=page_size(1024)` (`CGO_ENABLED=0`), or `PRAGMA page_size = 1024;` before initial DDL: Smaller 1 KB pages can reduce page-split contention on small-row high-contention tables.
 - `_pragma=hct_ndbfile(4)` or `PRAGMA hct_ndbfile = 4;` (1–127): Shards physical page storage across multiple files (`app.db-1` .. `app.db-4`) to reduce filesystem contention on large datasets.
+
+You can also manually convert a stock SQLite database into a new HC-Tree database via SQL (use `?local=true` when replication is enabled):
+
+```sql
+VACUUM main INTO 'file:/path/to/new.db?hctree=1';
+```
 
 ---
 
@@ -296,7 +302,7 @@ Compiling with `CGO_ENABLED=1` removes pure-Go `libc` translation overhead and d
 | **Concurrent Writers** | No (serialized write lock) | Yes (page-level MVCC + row rebase) | Yes (row & key-range MVCC) |
 | **Crash / Power-Loss Recovery** | Yes (`-wal` replay) | Yes (`-mw` log replay; `_sync=FULL` group commit) | **No** (unclean OS/process crash can corrupt local DB) |
 | **Database Download** (`GET /download`, `GET /databases/{id}`) | Yes | Yes (must run on a non-writing connection) | Yes (exports standard SQLite DB via `VACUUM INTO`) |
-| **JetStream Snapshots** (`--snapshot-interval`, `/snapshot`) | Yes | Yes | Export only (`VACUUM INTO`; `--from-latest-snapshot` restores stock SQLite) |
+| **JetStream Snapshots** (`--snapshot-interval`, `/snapshot`, `--from-latest-snapshot`) | Yes | Yes | Yes (via `VACUUM INTO`) |
 | **In-Memory Mode (`-m` / `--memory`)** | Yes (`vfs=memdb`) | No (`vfs=memdb` overrides VFS) | No |
 | **Multi-Process File Access** | Yes | Yes (requires `mw_mp=1`) | **No** (single OS process only) |
 | **Standard `sqlite3` File Format** | Yes | Yes (after clean close / compaction) | **No** (`Hctree database` header + `-pagemap` sidecars) |
@@ -323,8 +329,8 @@ Compiling with `CGO_ENABLED=1` removes pure-Go `libc` translation overhead and d
 
 #### 3. HC-Tree Limitations
 - **Experimental prototype — no crash or power-loss recovery**: HC-Tree does not maintain a crash-recovery WAL/rollback journal on disk. An OS crash, `SIGKILL`, or power outage can corrupt the local database (`<db>`, `<db>-pagemap`, `<db>-log-*`). Use HC-Tree only when NATS JetStream cluster replication can rebuild or replace a failed node.
-- **Backup & snapshot format (`/download` & `/snapshot` use `VACUUM INTO`)**: SQLite's Online Backup API (`sqlite3_backup_*`) and `sqlite3_serialize()` do **not** work on HC-Tree databases. `GET /download`, `GET /databases/{id}`, `POST /snapshot`, and `--snapshot-interval` export HC-Tree databases as standard single-file SQLite databases via `VACUUM INTO`. Because snapshots are stored in stock SQLite format, `--from-latest-snapshot` restores a stock SQLite file rather than an HC-Tree database.
-- **Creation-time format & `BEGIN CONCURRENT`**: `hctree=1` only formats a brand-new database file (opening an existing stock SQLite file with `hctree=1` keeps it as stock SQLite). Write transactions and autocommit writes automatically execute `BEGIN CONCURRENT` unless overridden by a different explicit `_txlock` mode.
+- **Backups & snapshots use `VACUUM INTO`**: SQLite's Online Backup API (`sqlite3_backup_*`) and `sqlite3_serialize()` do **not** work on HC-Tree databases. `GET /download`, `GET /databases/{id}`, `POST /snapshot`, and `--snapshot-interval` export HC-Tree databases as standard single-file SQLite databases via `VACUUM INTO`, and `--from-latest-snapshot` automatically converts the downloaded snapshot back into HC-Tree format when `hctree=1` is set on the DSN.
+- **Format conversion & `BEGIN CONCURRENT`**: Opening an existing stock SQLite file (or restoring a snapshot / preload file) with `hctree=1` stages a `VACUUM INTO 'file:...?hctree=1'` conversion before replacing the database files on disk; reopening an existing HC-Tree database (where `<db>-pagemap` already exists) preserves HC-Tree mode even without `hctree=1`. Write transactions and autocommit writes automatically execute `BEGIN CONCURRENT` unless overridden by an explicit `_txlock` mode.
 - **Requires `--async-replication` or 2PC for cluster replication**: Same commit-hook ordering constraint as multiwriter on `SQLITE_BUSY_SNAPSHOT` validation failures.
 - **Single-process & POSIX-only**: All connections to an HC-Tree database must reside in the **same OS process** (no external CLI/worker process sharing, and stock `sqlite3` tools cannot read the `Hctree database` file format). Supported on POSIX systems (Linux/macOS) only — not supported on Windows.
 - **SQL & memory constraints**: In-place `VACUUM` is a no-op (`VACUUM INTO` is supported), `PRAGMA locking_mode` is a no-op, and `BEGIN EXCLUSIVE` behaves like plain `BEGIN`. A transaction cannot commit while an unfinalized `SELECT` cursor is open on the same connection. Very large transactions that exceed available RAM (e.g., large `CREATE INDEX` builds) are inefficient, and any DDL statement fails validation if another client writes concurrently.

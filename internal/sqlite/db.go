@@ -237,11 +237,33 @@ func Load(ctx context.Context, dsn string, cfg LoadConfig) error {
 					return fmt.Errorf("failed to close temporary snapshot file: %w", err)
 				}
 				preloadFilename = tempSnapshot
+			} else if isHCTreeEnabledDSN(openDSN) && rawFilename != "" && rawFilename != ":memory:" && !isInMemoryDSN(openDSN) {
+				filename := rawFilename
+				if err := os.MkdirAll(filepath.Dir(filename), 0o755); err != nil {
+					return fmt.Errorf("failed to create snapshot directory for %q: %w", filename, err)
+				}
+				tmpFile, err := os.CreateTemp(filepath.Dir(filename), ".ha-snapshot-*.db")
+				if err != nil {
+					return fmt.Errorf("failed to create temporary snapshot file: %w", err)
+				}
+				tempSnapshot = tmpFile.Name()
+				if _, err := io.Copy(tmpFile, reader); err != nil {
+					_ = tmpFile.Close()
+					return fmt.Errorf("failed to stream snapshot to temporary file: %w", err)
+				}
+				if err := tmpFile.Close(); err != nil {
+					return fmt.Errorf("failed to close temporary snapshot file: %w", err)
+				}
+				slog.Info("converting snapshot to HC-Tree format", "filename", filename)
+				if err := convertStockFileToHCTree(ctx, tempSnapshot, filename, openDSN, cfg.Extensions); err != nil {
+					return fmt.Errorf("failed to convert snapshot to HC-Tree %q: %w", filename, err)
+				}
 			} else {
 				filename := rawFilename
 				if err := os.MkdirAll(filepath.Dir(filename), 0o755); err != nil {
 					return fmt.Errorf("failed to create snapshot directory for %q: %w", filename, err)
 				}
+				_ = removeDBStorageFiles(filename)
 				f, err := os.Create(filename)
 				if err != nil {
 					return fmt.Errorf("failed to create snapshot file %q: %w", filename, err)
@@ -255,6 +277,10 @@ func Load(ctx context.Context, dsn string, cfg LoadConfig) error {
 					return fmt.Errorf("failed to close snapshot file %q: %w", filename, err)
 				}
 				slog.Info("loading snapshot", "filename", filename)
+			}
+		} else if !cfg.MemDB && isHCTreeEnabledDSN(openDSN) {
+			if err := prepareDiskFileForHCTree(ctx, rawFilename, openDSN, cfg); err != nil {
+				return err
 			}
 		}
 		connector, err = newConnector(openDSN, cfg.Extensions, options...)
@@ -287,6 +313,11 @@ func Load(ctx context.Context, dsn string, cfg LoadConfig) error {
 			}
 		} else {
 			slog.Info("using data source name", "dsn", RedactDSN(openDSN))
+			if isHCTreeEnabledDSN(openDSN) {
+				if err := prepareDiskFileForHCTree(ctx, rawFilename, openDSN, cfg); err != nil {
+					return err
+				}
+			}
 			var err error
 			connector, err = newConnector(openDSN, cfg.Extensions, options...)
 			if err != nil {
@@ -729,9 +760,260 @@ func runTransaction(ctx context.Context, db *sql.DB, queries []Request) ([]*Resp
 	return list, nil
 }
 
+func dsnQueryValues(dsn string) url.Values {
+	idx := strings.IndexByte(dsn, '?')
+	if idx < 0 {
+		return nil
+	}
+	rawQuery := dsn[idx+1:]
+	if hashIdx := strings.IndexByte(rawQuery, '#'); hashIdx >= 0 {
+		rawQuery = rawQuery[:hashIdx]
+	}
+	vals, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return nil
+	}
+	return vals
+}
+
+func isHCTreeEnabledDSN(dsn string) bool {
+	q := dsnQueryValues(dsn)
+	if q == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(q.Get("hctree"))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func isInMemoryDSN(dsn string) bool {
+	q := dsnQueryValues(dsn)
+	if q == nil {
+		return false
+	}
+	return strings.EqualFold(q.Get("mode"), "memory") || q.Get("vfs") == "memdb"
+}
+
 func isMultiwriterDSN(dsn string) bool {
-	u, err := url.Parse(dsn)
-	return err == nil && (u.Query().Get("vfs") == "multiwriter" || u.Query().Get("hctree") == "1")
+	q := dsnQueryValues(dsn)
+	return (q != nil && q.Get("vfs") == "multiwriter") || isHCTreeEnabledDSN(dsn)
+}
+
+func prepareDiskFileForHCTree(ctx context.Context, rawFilename, openDSN string, cfg LoadConfig) error {
+	if rawFilename == "" || rawFilename == ":memory:" || isInMemoryDSN(openDSN) {
+		return nil
+	}
+	fi, err := os.Stat(rawFilename)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if cfg.PreloadFile != "" {
+				if pfi, pErr := os.Stat(cfg.PreloadFile); pErr == nil && !pfi.IsDir() {
+					slog.Info("preloading database into HC-Tree format", "source", cfg.PreloadFile, "filename", rawFilename)
+					return convertStockFileToHCTree(ctx, cfg.PreloadFile, rawFilename, openDSN, cfg.Extensions)
+				}
+			}
+			return nil
+		}
+		return err
+	}
+	if fi.IsDir() {
+		return nil
+	}
+	if fileExists(rawFilename + "-pagemap") {
+		return nil
+	}
+	if fi.Size() == 0 {
+		if fileExists(rawFilename+"-wal") || fileExists(rawFilename+"-journal") {
+			slog.Info("converting stock SQLite database to HC-Tree format", "filename", rawFilename)
+			return convertStockFileToHCTree(ctx, rawFilename, rawFilename, openDSN, cfg.Extensions)
+		}
+		_ = os.Remove(rawFilename)
+		return nil
+	}
+	const (
+		stockSQLiteHeader = "SQLite format 3\x00"
+		hctreeHeader      = "Hctree database version "
+	)
+	hdr, err := readFileHeader(rawFilename, 32)
+	if err != nil {
+		return err
+	}
+	if len(hdr) >= len(hctreeHeader) && string(hdr[:len(hctreeHeader)]) == hctreeHeader {
+		return nil
+	}
+	if len(hdr) >= len(stockSQLiteHeader) && string(hdr[:len(stockSQLiteHeader)]) == stockSQLiteHeader {
+		slog.Info("converting stock SQLite database to HC-Tree format", "filename", rawFilename)
+		return convertStockFileToHCTree(ctx, rawFilename, rawFilename, openDSN, cfg.Extensions)
+	}
+	return nil
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+func readFileHeader(path string, maxBytes int) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	buf := make([]byte, maxBytes)
+	n, err := io.ReadFull(f, buf)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, err
+	}
+	return buf[:n], nil
+}
+
+func parseRequestedPageSize(dsn string) int {
+	q := dsnQueryValues(dsn)
+	if q == nil {
+		return 0
+	}
+	parseValidPageSize := func(raw string) int {
+		n, err := strconv.Atoi(strings.TrimSpace(raw))
+		if err != nil || n < 512 || n > 65536 || n&(n-1) != 0 {
+			return 0
+		}
+		return n
+	}
+	if ps := parseValidPageSize(q.Get("_page_size")); ps > 0 {
+		return ps
+	}
+	for _, pragma := range q["_pragma"] {
+		trimmed := strings.TrimSpace(pragma)
+		lower := strings.ToLower(trimmed)
+		if !strings.HasPrefix(lower, "page_size") {
+			continue
+		}
+		rest := strings.TrimSpace(trimmed[len("page_size"):])
+		if strings.HasPrefix(rest, "(") && strings.HasSuffix(rest, ")") {
+			if ps := parseValidPageSize(rest[1 : len(rest)-1]); ps > 0 {
+				return ps
+			}
+		} else if after, ok := strings.CutPrefix(rest, "="); ok {
+			if ps := parseValidPageSize(after); ps > 0 {
+				return ps
+			}
+		}
+	}
+	return 0
+}
+
+func convertStockFileToHCTree(ctx context.Context, srcFile, destFile, targetDSN string, extensions []string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	absSrc, err := filepath.Abs(srcFile)
+	if err != nil {
+		return fmt.Errorf("resolve source path %q: %w", srcFile, err)
+	}
+	absDest, err := filepath.Abs(destFile)
+	if err != nil {
+		return fmt.Errorf("resolve destination path %q: %w", destFile, err)
+	}
+	destDir := filepath.Dir(absDest)
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return fmt.Errorf("create destination directory %q: %w", destDir, err)
+	}
+
+	stageDir, err := os.MkdirTemp(destDir, ".ha-hct-conv-*")
+	if err != nil {
+		return fmt.Errorf("create temporary conversion directory: %w", err)
+	}
+	defer os.RemoveAll(stageDir)
+
+	stagePath := filepath.Join(stageDir, filepath.Base(absDest))
+	targetURI := (&url.URL{
+		Scheme:   "file",
+		OmitHost: true,
+		Path:     filepath.ToSlash(stagePath),
+		RawQuery: "hctree=1",
+	}).String()
+
+	localCtx := ha.ContextLocalDB(ctx, true)
+	if err := vacuumStockIntoHCTree(localCtx, absSrc, targetURI, parseRequestedPageSize(targetDSN), extensions); err != nil {
+		return fmt.Errorf("convert %q to HC-Tree: %w", srcFile, err)
+	}
+	if _, err := os.Stat(stagePath + "-pagemap"); err != nil {
+		return fmt.Errorf("HC-Tree conversion of %q did not produce pagemap sidecar: %w", srcFile, err)
+	}
+
+	if err := removeDBStorageFiles(absDest); err != nil {
+		return fmt.Errorf("remove previous database files for %q: %w", destFile, err)
+	}
+	entries, err := os.ReadDir(stageDir)
+	if err != nil {
+		return fmt.Errorf("read staged HC-Tree directory: %w", err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		srcEntry := filepath.Join(stageDir, entry.Name())
+		dstEntry := filepath.Join(destDir, entry.Name())
+		if err := os.Rename(srcEntry, dstEntry); err != nil {
+			return fmt.Errorf("install converted HC-Tree file %q: %w", dstEntry, err)
+		}
+	}
+	return nil
+}
+
+func vacuumStockIntoHCTree(ctx context.Context, absSrc, targetURI string, pageSize int, extensions []string) error {
+	openSource := func(rawQuery string) (*ha.Connector, *sql.DB, *sql.Conn, error) {
+		srcURI := (&url.URL{
+			Scheme:   "file",
+			OmitHost: true,
+			Path:     filepath.ToSlash(absSrc),
+			RawQuery: rawQuery,
+		}).String()
+		c, err := newConnector(srcURI, extensions, ha.WithAutoStart(false))
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		db := sql.OpenDB(c)
+		db.SetMaxOpenConns(1)
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			_ = db.Close()
+			c.Close()
+			return nil, nil, nil, err
+		}
+		return c, db, conn, nil
+	}
+
+	c, db, conn, err := openSource("_timeout=5000")
+	if err != nil {
+		var roErr error
+		c, db, conn, roErr = openSource("mode=ro&_timeout=5000")
+		if roErr != nil {
+			return err
+		}
+	}
+	defer func() {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if db != nil {
+			_ = db.Close()
+		}
+		if c != nil {
+			c.Close()
+		}
+	}()
+
+	if pageSize > 0 {
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA page_size = %d", pageSize)); err != nil {
+			return err
+		}
+	}
+	_, err = conn.ExecContext(ctx, "VACUUM main INTO ?", targetURI)
+	return err
 }
 
 func isSQLiteBusyError(err error) bool {
@@ -788,6 +1070,22 @@ func RemoveDatabaseFiles(dbfile string) error {
 	if dbfile == "" {
 		return nil
 	}
+	if err := removeDBStorageFiles(dbfile); err != nil {
+		return err
+	}
+	matches, err := filepath.Glob(strings.TrimSuffix(dbfile, ".db") + "_history.db*")
+	if err == nil {
+		for _, m := range matches {
+			_ = os.Remove(m)
+		}
+	}
+	return nil
+}
+
+func removeDBStorageFiles(dbfile string) error {
+	if dbfile == "" {
+		return nil
+	}
 	if err := os.Remove(dbfile); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -797,7 +1095,6 @@ func RemoveDatabaseFiles(dbfile string) error {
 	patterns := []string{
 		dbfile + "-log-*",
 		dbfile + "-mw*",
-		strings.TrimSuffix(dbfile, ".db") + "_history.db*",
 	}
 	for _, pattern := range patterns {
 		matches, err := filepath.Glob(pattern)

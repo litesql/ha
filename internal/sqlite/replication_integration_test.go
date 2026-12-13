@@ -413,3 +413,102 @@ func TestLeaderElectionSelectsExactLeader(t *testing.T) {
 	}
 }
 
+func TestHCTreeSnapshotAndRestoreFromLatestSnapshot(t *testing.T) {
+	ctx := context.Background()
+	nats := startTestNATSServer(t)
+	t.Cleanup(func() { Shutdown() })
+
+	dir := t.TempDir()
+	leaderPath := filepath.Join(dir, "hct_snap_node1.db")
+	followerPath := filepath.Join(dir, "hct_snap_node2.db")
+
+	const repID = "integration-hctree-snapshot-restore"
+	leaderOpts := []ha.Option{
+		ha.WithName("hct-snap-node1"),
+		ha.WithReplicationID(repID),
+		ha.WithReplicationURL(nats.ClientURL()),
+		ha.WithReplicas(1),
+		ha.WithAsyncPublisher(),
+		ha.WithSnapshotInterval(time.Hour),
+	}
+	followerOpts := []ha.Option{
+		ha.WithName("hct-snap-node2"),
+		ha.WithReplicationID(repID),
+		ha.WithReplicationURL(nats.ClientURL()),
+		ha.WithReplicas(1),
+		ha.WithAsyncPublisher(),
+	}
+
+	if err := Load(ctx, "file:"+leaderPath+"?hctree=1&_timeout=5000", LoadConfig{
+		MaxConns: 8,
+		Options:  leaderOpts,
+	}); err != nil {
+		t.Fatalf("load hctree leader: %v", err)
+	}
+	leader, err := DB("hct_snap_node1.db")
+	if err != nil {
+		t.Fatalf("open leader: %v", err)
+	}
+	if !isHCTreeDB(ctx, leader) {
+		t.Fatal("expected leader to be HC-Tree")
+	}
+
+	if _, err := Exec(ctx, leader, "CREATE TABLE orders (id INTEGER PRIMARY KEY, item TEXT NOT NULL)", nil); err != nil {
+		t.Fatalf("create orders: %v", err)
+	}
+	for i := 1; i <= 5; i++ {
+		if _, err := Exec(ctx, leader, "INSERT INTO orders (id, item) VALUES ($1, $2)", map[string]any{
+			"$1": i,
+			"$2": fmt.Sprintf("pre-snap-%d", i),
+		}); err != nil {
+			t.Fatalf("insert pre-snap %d: %v", i, err)
+		}
+	}
+
+	leaderConn, err := Connector("hct_snap_node1.db")
+	if err != nil {
+		t.Fatalf("get leader connector: %v", err)
+	}
+	// Wait for async outbox publisher to flush all 6 changesets (1 CREATE + 5 INSERTs) before snapshot.
+	deadline := time.Now().Add(10 * time.Second)
+	for leaderConn.PubSeq() < 6 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	seq, err := leaderConn.TakeSnapshot(ctx)
+	if err != nil {
+		t.Fatalf("TakeSnapshot on hctree leader failed: %v", err)
+	}
+	if seq == 0 {
+		t.Fatalf("expected non-zero snapshot sequence, got %d", seq)
+	}
+
+	// Write additional rows after the snapshot so the follower must combine snapshot conversion + stream catch-up.
+	for i := 6; i <= 8; i++ {
+		if _, err := Exec(ctx, leader, "INSERT INTO orders (id, item) VALUES ($1, $2)", map[string]any{
+			"$1": i,
+			"$2": fmt.Sprintf("post-snap-%d", i),
+		}); err != nil {
+			t.Fatalf("insert post-snap %d: %v", i, err)
+		}
+	}
+
+	if err := Load(ctx, "file:"+followerPath+"?hctree=1&_timeout=5000", LoadConfig{
+		FromLatestSnapshot: true,
+		MaxConns:           8,
+		Options:            followerOpts,
+	}); err != nil {
+		t.Fatalf("load hctree follower from latest snapshot: %v", err)
+	}
+	follower, err := DB("hct_snap_node2.db")
+	if err != nil {
+		t.Fatalf("open follower: %v", err)
+	}
+	if !isHCTreeDB(ctx, follower) {
+		t.Fatal("expected follower restored from snapshot with hctree=1 to be an HC-Tree database")
+	}
+
+	waitForRowCount(t, follower, "SELECT COUNT(*) FROM orders", 8)
+	waitForNamedValue(t, follower, "SELECT item FROM orders WHERE id = 1", "pre-snap-1")
+	waitForNamedValue(t, follower, "SELECT item FROM orders WHERE id = 8", "post-snap-8")
+}
+
