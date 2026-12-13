@@ -266,7 +266,7 @@ func TestApplyProxiedChangeEscapesIdentifiers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to load memdb: %v", err)
 	}
-	defer Drop(ctx, "proxied_escape_test.db")
+	defer Shutdown()
 
 	db, err := DB("proxied_escape_test.db")
 	if err != nil {
@@ -358,7 +358,7 @@ func TestIsQueryAndExecReturningCTEPragma(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to load memdb: %v", err)
 	}
-	defer Drop(ctx, "query_types_test.db")
+	defer Shutdown()
 
 	db, err := DB("query_types_test.db")
 	if err != nil {
@@ -406,7 +406,7 @@ func TestDeserializeInMemoryDB(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to load example.db into memdb: %v", err)
 	}
-	defer Drop(ctx, "example.db")
+	defer Shutdown()
 
 	db, err := DB("example.db")
 	if err != nil {
@@ -467,7 +467,7 @@ func TestGetArgsNamedWithDollarPrefixAndEmptyKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to load memdb: %v", err)
 	}
-	defer Drop(ctx, "args_test.db")
+	defer Shutdown()
 
 	db, err := DB("args_test.db")
 	if err != nil {
@@ -508,7 +508,7 @@ func TestResolveDatabaseID(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("failed to load memdb: %v", err)
 	}
-	defer Drop(ctx, "resolve_test.db")
+	defer Shutdown()
 
 	for _, input := range []string{"resolve_test.db", "resolve_test", "'resolve_test'", "`resolve_test.db`;", " \"resolve_test\" "} {
 		got, ok := ResolveDatabaseID(input)
@@ -560,7 +560,7 @@ func TestMysqlPositionTrackerReplicaPositionErrorHandling(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("failed to load memdb: %v", err)
 	}
-	defer Drop(ctx, "mysql_tracker_test.db")
+	defer Shutdown()
 
 	db, err := DB("mysql_tracker_test.db")
 	if err != nil {
@@ -678,7 +678,7 @@ func TestApplyProxiedChangeRejectsMismatchedSlices(t *testing.T) {
 	if err := Load(ctx, "file:/mismatch_test.db?vfs=memdb", LoadConfig{MemDB: true, MaxConns: 2}); err != nil {
 		t.Fatalf("load memdb: %v", err)
 	}
-	defer Drop(ctx, "mismatch_test.db")
+	defer Shutdown()
 	db, _ := DB("mismatch_test.db")
 	_, _ = db.ExecContext(ctx, "CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
 
@@ -704,7 +704,7 @@ func TestPgPositionTrackerEmptyAndValidLSN(t *testing.T) {
 	if err := Load(ctx, "file:/pg_tracker_test.db?vfs=memdb", LoadConfig{MemDB: true, MaxConns: 2}); err != nil {
 		t.Fatalf("load memdb: %v", err)
 	}
-	defer Drop(ctx, "pg_tracker_test.db")
+	defer Shutdown()
 	db, _ := DB("pg_tracker_test.db")
 	if _, err := db.ExecContext(ctx, positionTrackerCreateStatement); err != nil {
 		t.Fatalf("create tracker table: %v", err)

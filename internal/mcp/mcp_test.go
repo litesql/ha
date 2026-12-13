@@ -16,7 +16,7 @@ func TestMCPQueryAndSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to load memdb: %v", err)
 	}
-	defer sqlite.Drop(ctx, "mcp_test.db")
+	defer sqlite.Shutdown()
 
 	_, _, err = Query(ctx, nil, QueryInput{
 		DatabaseID: "mcp_test.db",

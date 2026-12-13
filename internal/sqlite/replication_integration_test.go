@@ -23,6 +23,7 @@ func startTestNATSServer(t *testing.T) *natsserver.Server {
 		NoLog:     true,
 		NoSigs:    true,
 		JetStream: true,
+		StoreDir:  t.TempDir(),
 	}
 	s, err := natsserver.NewServer(opts)
 	if err != nil {
@@ -34,77 +35,106 @@ func startTestNATSServer(t *testing.T) *natsserver.Server {
 	}
 	t.Cleanup(func() {
 		s.Shutdown()
+		s.WaitForShutdown()
 	})
 	return s
 }
 
 func startTestNATSCluster(t *testing.T, size int) (*nats.Conn, []*natsserver.Server) {
 	t.Helper()
-	routes := make([]*url.URL, 0, size)
-	clusterPorts := make([]int, size)
-	for i := range clusterPorts {
-		clusterPorts[i] = freePort(t)
-		routes = append(routes, &url.URL{Scheme: "nats", Host: fmt.Sprintf("127.0.0.1:%d", clusterPorts[i])})
-	}
-
-	servers := make([]*natsserver.Server, size)
-	for i := range servers {
-		opts := natsserver.Options{
-			ServerName: fmt.Sprintf("node%d", i+1),
-			Host:       "127.0.0.1",
-			Port:       -1,
-			JetStream:  true,
-			StoreDir:   t.TempDir(),
-			NoLog:      true,
-			NoSigs:     true,
-			Cluster: natsserver.ClusterOpts{
-				Name: "test-cluster",
-				Host: "127.0.0.1",
-				Port: clusterPorts[i],
-			},
-			Routes: routes,
+	const maxAttempts = 3
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		clusterPorts := freePorts(t, size)
+		routes := make([]*url.URL, 0, size)
+		for _, port := range clusterPorts {
+			routes = append(routes, &url.URL{Scheme: "nats", Host: fmt.Sprintf("127.0.0.1:%d", port)})
 		}
-		ns, err := natsserver.NewServer(&opts)
-		if err != nil {
-			t.Fatalf("new nats cluster node %d: %v", i+1, err)
-		}
-		go ns.Start()
-		servers[i] = ns
-	}
 
-	for _, ns := range servers {
-		if !ns.ReadyForConnections(20 * time.Second) {
-			t.Fatalf("nats cluster node %q did not become ready", ns.Name())
-		}
-	}
-
-	deadline := time.Now().Add(30 * time.Second)
-	for time.Now().Before(deadline) {
-		ready := true
-		for _, ns := range servers {
-			if !ns.JetStreamEnabled() || !ns.JetStreamIsCurrent() {
-				ready = false
-				break
+		servers := make([]*natsserver.Server, size)
+		startFailed := false
+		for i := range servers {
+			opts := natsserver.Options{
+				ServerName: fmt.Sprintf("node%d", i+1),
+				Host:       "127.0.0.1",
+				Port:       -1,
+				JetStream:  true,
+				StoreDir:   t.TempDir(),
+				NoLog:      true,
+				NoSigs:     true,
+				Cluster: natsserver.ClusterOpts{
+					Name: "test-cluster",
+					Host: "127.0.0.1",
+					Port: clusterPorts[i],
+				},
+				Routes: routes,
 			}
-			if ns.JetStreamIsLeader() && len(ns.JetStreamClusterPeers()) < len(servers) {
-				ready = false
-				break
-			}
-		}
-		if ready && metaLeader(servers) != nil {
-			nc, err := nats.Connect(servers[0].ClientURL())
+			ns, err := natsserver.NewServer(&opts)
 			if err != nil {
-				t.Fatalf("connect to cluster: %v", err)
+				startFailed = true
+				break
 			}
-			t.Cleanup(nc.Close)
-			return nc, servers
+			go ns.Start()
+			servers[i] = ns
 		}
-		time.Sleep(200 * time.Millisecond)
+
+		shutdownAll := func() {
+			for _, ns := range servers {
+				if ns != nil {
+					ns.Shutdown()
+				}
+			}
+			for _, ns := range servers {
+				if ns != nil {
+					ns.WaitForShutdown()
+				}
+			}
+		}
+
+		if !startFailed {
+			for _, ns := range servers {
+				if !ns.ReadyForConnections(10 * time.Second) {
+					startFailed = true
+					break
+				}
+			}
+		}
+		if startFailed {
+			shutdownAll()
+			if attempt == maxAttempts {
+				t.Fatalf("nats cluster failed to start after %d attempts", maxAttempts)
+			}
+			continue
+		}
+
+		deadline := time.Now().Add(30 * time.Second)
+		for time.Now().Before(deadline) {
+			ready := true
+			for _, ns := range servers {
+				if !ns.JetStreamEnabled() || !ns.JetStreamIsCurrent() {
+					ready = false
+					break
+				}
+				if ns.JetStreamIsLeader() && len(ns.JetStreamClusterPeers()) < len(servers) {
+					ready = false
+					break
+				}
+			}
+			if ready && metaLeader(servers) != nil {
+				t.Cleanup(shutdownAll)
+				nc, err := nats.Connect(servers[0].ClientURL())
+				if err != nil {
+					t.Fatalf("connect to cluster: %v", err)
+				}
+				t.Cleanup(nc.Close)
+				return nc, servers
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		shutdownAll()
+		if attempt == maxAttempts {
+			t.Fatal("nats jetstream cluster is not ready")
+		}
 	}
-	for _, ns := range servers {
-		ns.Shutdown()
-	}
-	t.Fatal("nats jetstream cluster is not ready")
 	return nil, nil
 }
 
@@ -117,14 +147,25 @@ func metaLeader(servers []*natsserver.Server) *natsserver.Server {
 	return nil
 }
 
-func freePort(t *testing.T) int {
+func freePorts(t *testing.T, count int) []int {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("free port: %v", err)
+	listeners := make([]net.Listener, 0, count)
+	ports := make([]int, count)
+	for i := range count {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			for _, opened := range listeners {
+				_ = opened.Close()
+			}
+			t.Fatalf("free port: %v", err)
+		}
+		listeners = append(listeners, l)
+		ports[i] = l.Addr().(*net.TCPAddr).Port
 	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port
+	for _, l := range listeners {
+		_ = l.Close()
+	}
+	return ports
 }
 
 func waitForRowCount(t *testing.T, db *sql.DB, query string, expected int) {
@@ -359,7 +400,8 @@ func TestReplicationPropagatesLaterWritesAfterFollowerStarts(t *testing.T) {
 }
 
 func TestLeaderElectionSelectsExactLeader(t *testing.T) {
-	_, servers := startTestNATSCluster(t, 2)
+	const clusterSize = 3
+	_, servers := startTestNATSCluster(t, clusterSize)
 	conns := make([]*nats.Conn, 0, len(servers))
 	for _, s := range servers {
 		nc, err := nats.Connect(s.ClientURL())
@@ -368,24 +410,23 @@ func TestLeaderElectionSelectsExactLeader(t *testing.T) {
 		}
 		conns = append(conns, nc)
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(func() {
+		cancel()
 		for _, nc := range conns {
 			nc.Close()
-		}
-		for _, ns := range servers {
-			ns.Shutdown()
 		}
 	})
 
 	providers := make([]ha.LeaderProvider, 0, len(servers))
 	for i, nc := range conns {
 		dl, err := ha.StartLeaderElection(
-			context.Background(),
+			ctx,
 			fmt.Sprintf("127.0.0.1:%d", 5200+i),
 			nc,
 			"leader.election.test",
-			2,
-			2,
+			clusterSize,
+			clusterSize,
 			filepath.Join(t.TempDir(), fmt.Sprintf("ha-election-%d.log", i+1)),
 		)
 		if err != nil {
@@ -429,7 +470,6 @@ func TestHCTreeSnapshotAndRestoreFromLatestSnapshot(t *testing.T) {
 		ha.WithReplicationURL(nats.ClientURL()),
 		ha.WithReplicas(1),
 		ha.WithAsyncPublisher(),
-		ha.WithSnapshotInterval(time.Hour),
 	}
 	followerOpts := []ha.Option{
 		ha.WithName("hct-snap-node2"),
@@ -469,10 +509,15 @@ func TestHCTreeSnapshotAndRestoreFromLatestSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get leader connector: %v", err)
 	}
-	// Wait for async outbox publisher to flush all 6 changesets (1 CREATE + 5 INSERTs) before snapshot.
+	// Wait for async outbox publisher AND local subscriber sequence tracking to process
+	// all 6 changesets (1 CREATE + 5 INSERTs) before taking a manual snapshot.
 	deadline := time.Now().Add(10 * time.Second)
-	for leaderConn.PubSeq() < 6 && time.Now().Before(deadline) {
+	for (leaderConn.PubSeq() < 6 || leaderConn.LatestSeq() < 6) && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
+	}
+	if leaderConn.PubSeq() < 6 || leaderConn.LatestSeq() < 6 {
+		t.Fatalf("timeout waiting for leader sequences to reach 6: pubSeq=%d latestSeq=%d",
+			leaderConn.PubSeq(), leaderConn.LatestSeq())
 	}
 	seq, err := leaderConn.TakeSnapshot(ctx)
 	if err != nil {

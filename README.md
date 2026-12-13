@@ -195,7 +195,7 @@ CREATE DATABASE "orders.db?_journal=WAL&_sync=NORMAL&_timeout=5000&_txlock=immed
 
 #### 2. Multiwriter (`vfs=multiwriter`)
 
-Build with `CGO_ENABLED=0` on `linux/amd64` or `windows/amd64` (or use the pre-built GitHub Release binary for those targets), enable `--async-replication`, and pass `vfs=multiwriter&mw_rebase=1&_txlock=immediate`:
+Build with `CGO_ENABLED=0` (or use the pre-built GitHub Release binary for those targets), enable `--async-replication`, and pass `vfs=multiwriter&mw_rebase=1&_txlock=immediate`:
 
 ```bash
 # Build pure-Go binary with built-in multiwriter VFS (linux/amd64 or windows/amd64)
@@ -298,7 +298,7 @@ Compiling with `CGO_ENABLED=1` removes pure-Go `libc` translation overhead and d
 
 | Capability | WAL | Multiwriter (`vfs=multiwriter`) | HC-Tree (`hctree=1`) |
 |---|---|---|---|
-| **Build / Platform Support** | All platforms (`CGO_ENABLED=0` & `1`) | `CGO_ENABLED=0` on `linux/amd64` & `windows/amd64` only | Linux & macOS (`CGO_ENABLED=0` & `1`; POSIX only) |
+| **Build / Platform Support** | All platforms (`CGO_ENABLED=0` & `1`) | `CGO_ENABLED=0` on `linux/amd64/arm64`, `darwin/amd64/arm64` & `windows/amd64/arm64` only | Linux & macOS (`CGO_ENABLED=0` & `1`; POSIX only) |
 | **Concurrent Writers** | No (serialized write lock) | Yes (page-level MVCC + row rebase) | Yes (row & key-range MVCC) |
 | **Crash / Power-Loss Recovery** | Yes (`-wal` replay) | Yes (`-mw` log replay; `_sync=FULL` group commit) | **No** (unclean OS/process crash can corrupt local DB) |
 | **Database Download** (`GET /download`, `GET /databases/{id}`) | Yes | Yes (must run on a non-writing connection) | Yes (exports standard SQLite DB via `VACUUM INTO`) |
@@ -317,7 +317,7 @@ Compiling with `CGO_ENABLED=1` removes pure-Go `libc` translation overhead and d
 - **Local filesystem required**: WAL shared-memory (`-shm`) requires a local filesystem supporting POSIX/Windows file locking and `mmap` (do not place databases on NFS/SMB).
 
 #### 2. Multiwriter Limitations
-- **Pure-Go `linux/amd64` & `windows/amd64` only**: The bundled `sqlite-hctree-multiwriter/ccgo` VFS is compiled only when `CGO_ENABLED=0` on `amd64` Linux and Windows. `CGO_ENABLED=1` builds (including the official Docker image) and `arm64`/`darwin` builds fail with `no such vfs: multiwriter` (and `--extensions` loads extensions *after* `sqlite3_open_v2`, so it cannot bootstrap `vfs=multiwriter` on initial open).
+- **Pure-Go `linux (amd64/arm64)`, `darwin (amd64/arm64)` & `windows (amd64/arm64)` only**: The bundled `sqlite-hctree-multiwriter/ccgo` VFS is compiled only when `CGO_ENABLED=0`. `CGO_ENABLED=1` builds (including the official Docker image) builds fail with `no such vfs: multiwriter` (and `--extensions` loads extensions *after* `sqlite3_open_v2`, so it cannot bootstrap `vfs=multiwriter` on initial open).
 - **Requires `--async-replication` or 2PC for cluster replication**: Using default synchronous commit-hook replication with `vfs=multiwriter` can publish changesets for transactions that subsequently fail page validation with `SQLITE_BUSY_SNAPSHOT`.
 - **`mw_rebase=1` only applies to write-only point statements**: Transactions that run `SELECT`/`WITH`/`VALUES`, table scans, joins, subqueries, triggers, virtual tables, DDL, `AUTOINCREMENT`, `REPLACE`, rolled-back savepoints, or modify the same row twice cannot be rebased and fall back to page-level validation and full transaction retry.
 - **2-second DDL pause under concurrent writes**: Any DDL statement (`CREATE`, `ALTER`, `DROP`, including HA's one-time lazy `ha_outbox` creation on first replicated write) waits up to `2s` for active write transactions on other connections to finish.

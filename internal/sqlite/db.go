@@ -133,11 +133,11 @@ func Load(ctx context.Context, dsn string, cfg LoadConfig) error {
 				delete(proxiedSubscription, id)
 			}
 			delete(proxiedErrors, id)
-			if db != nil {
-				_ = db.Close()
-			}
 			if connector != nil {
 				connector.Close()
+			}
+			if db != nil {
+				_ = db.Close()
 			}
 			if proxiedDB != nil {
 				_ = proxiedDB.Close()
@@ -1057,8 +1057,12 @@ func Drop(ctx context.Context, id string) (string, error) {
 		delete(proxiedSubscription, id)
 	}
 	delete(proxiedErrors, id)
-	dbConnector.db.Close()
-	dbConnector.connector.Close()
+	if dbConnector.connector != nil {
+		dbConnector.connector.Close()
+	}
+	if dbConnector.db != nil {
+		_ = dbConnector.db.Close()
+	}
 	if dbConnector.proxiedDB != nil {
 		_ = dbConnector.proxiedDB.Close()
 	}
@@ -1152,11 +1156,11 @@ func Shutdown() {
 	clear(proxiedErrors)
 	for id, connDB := range dbs {
 		if id != "" && connDB != nil {
-			if connDB.db != nil {
-				_ = connDB.db.Close()
-			}
 			if connDB.connector != nil {
 				connDB.connector.Close()
+			}
+			if connDB.db != nil {
+				_ = connDB.db.Close()
 			}
 			if connDB.proxiedDB != nil {
 				_ = connDB.proxiedDB.Close()

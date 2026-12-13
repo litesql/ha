@@ -4,28 +4,25 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"os"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/litesql/go-ha"
 	"github.com/litesql/ha/internal/sqlite"
 	"github.com/litesql/ha/internal/wire/postgresql"
 )
 
-func TestMain(m *testing.M) {
-	err := sqlite.Load(context.TODO(), "file:/test.db?vfs=memdb", sqlite.LoadConfig{
+func setupTestDB(t *testing.T) {
+	t.Helper()
+	err := sqlite.Load(context.Background(), "file:/test.db?vfs=memdb", sqlite.LoadConfig{
 		MemDB:    true,
 		MaxConns: 10,
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to load sqlite databases: %v\n", err)
-		os.Exit(1)
+		t.Fatalf("failed to load sqlite databases: %v", err)
 	}
-	defer ha.Shutdown()
-	os.Exit(m.Run())
+	t.Cleanup(sqlite.Shutdown)
 }
 
 func TestServe(t *testing.T) {
@@ -123,6 +120,7 @@ func TestServe(t *testing.T) {
 
 	for name, tc := range tt {
 		t.Run(name, func(t *testing.T) {
+			setupTestDB(t)
 			listener, err := net.Listen("tcp", ":0")
 			if err != nil {
 				t.Fatalf("failed to create listener: %v", err)
@@ -135,11 +133,10 @@ func TestServe(t *testing.T) {
 			if err != nil {
 				t.Fatalf("failed to create server: %v", err)
 			}
+			defer server.Shutdown(context.Background())
 
 			go func() {
-				if err := server.Serve(listener); err != nil {
-					t.Errorf("server failed: %v", err)
-				}
+				_ = server.Serve(listener)
 			}()
 			port := listener.Addr().(*net.TCPAddr).Port
 			connString := fmt.Sprintf("postgresql://%s:%s@localhost:%d/ha", "test", "test", port)
@@ -205,6 +202,7 @@ func TestServe(t *testing.T) {
 }
 
 func TestTransaction(t *testing.T) {
+	setupTestDB(t)
 	listener, err := net.Listen("tcp", ":0")
 	if err != nil {
 		t.Fatalf("failed to create listener: %v", err)
@@ -220,9 +218,7 @@ func TestTransaction(t *testing.T) {
 	defer server.Shutdown(context.TODO())
 
 	go func() {
-		if err := server.Serve(listener); err != nil {
-			t.Errorf("server failed: %v", err)
-		}
+		_ = server.Serve(listener)
 	}()
 
 	port := listener.Addr().(*net.TCPAddr).Port
@@ -310,6 +306,7 @@ func TestTransaction(t *testing.T) {
 }
 
 func TestTransactionPrepared(t *testing.T) {
+	setupTestDB(t)
 	listener, err := net.Listen("tcp", ":0")
 	if err != nil {
 		t.Fatalf("failed to create listener: %v", err)
@@ -325,9 +322,7 @@ func TestTransactionPrepared(t *testing.T) {
 	defer server.Shutdown(context.TODO())
 
 	go func() {
-		if err := server.Serve(listener); err != nil {
-			t.Errorf("server failed: %v", err)
-		}
+		_ = server.Serve(listener)
 	}()
 
 	port := listener.Addr().(*net.TCPAddr).Port
@@ -414,6 +409,7 @@ func TestTransactionPrepared(t *testing.T) {
 }
 
 func TestHandshakeDatabaseAndSetUnsetDatabase(t *testing.T) {
+	setupTestDB(t)
 	ctx := context.Background()
 	err := sqlite.Load(ctx, "file:/second.db?vfs=memdb", sqlite.LoadConfig{
 		MemDB:    true,
@@ -501,6 +497,7 @@ func TestHandshakeDatabaseAndSetUnsetDatabase(t *testing.T) {
 }
 
 func TestCreateAndDropDatabaseWithLeadingWhitespace(t *testing.T) {
+	setupTestDB(t)
 	ctx := context.Background()
 	listener, err := net.Listen("tcp", ":0")
 	if err != nil {

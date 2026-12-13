@@ -151,8 +151,8 @@ github.com/litesql/postgresql v0.1.5 h1:4xfsqJoWa716PIUgfeN7iGFhVHaQExp8GBxsYWMZ
 github.com/litesql/postgresql v0.1.5/go.mod h1:n6/QZ0fTunyQr9ZTUS1OJlpGHJOGXRtXFTxfJFqm1Qo=
 github.com/litesql/sqlite v0.0.3 h1:FfFZgr9jQyzsvs7DHWW98yCm8oCCSHtqpYwriMzQtME=
 github.com/litesql/sqlite v0.0.3/go.mod h1:AZYZv2NPGVx1BhAs2piofgQxjV9wYYSDSA5kFly+Vgs=
-github.com/litesql/sqlite-hctree-multiwriter v0.7.5 h1:44Irvl8fTMRJOcNIQqcb9VT+mUCKapr3WqwruF4SMBA=
-github.com/litesql/sqlite-hctree-multiwriter v0.7.5/go.mod h1:7m+5b4fAnxcqQXudW0uhY2L4WPYJgI8HUDRZPjSMRcE=
+github.com/litesql/sqlite-hctree-multiwriter v0.7.7 h1:BckeGzX4sMQdCJyfIT3llvc+zlGdomKd86XVsDtZ/Zs=
+github.com/litesql/sqlite-hctree-multiwriter v0.7.7/go.mod h1:tonkyAWIujCFfB7nQ0vjpqBs4IThyRkH3EpmAKZiMUg=
 github.com/lucasb-eyer/go-colorful v1.3.0 h1:2/yBRLdWBZKrf7gB40FoiKfAWYQ0lqNcbuQwVHXptag=
 github.com/lucasb-eyer/go-colorful v1.3.0/go.mod h1:R4dSotOR9KMtayYi1e77YzuveK+i7ruzyGqttikkLy0=
 github.com/mattn/go-isatty v0.0.24 h1:tGZZoVgT/KiqK1c8ocVLeDS8BSWMRd47J3Lbz7vsReI=
