@@ -269,10 +269,11 @@ func (W _github_com_litesql_go_ha_ChangeSetInterceptor) BeforeApply(a0 *ha.Chang
 
 // _github_com_litesql_go_ha_ConnHooksProvider is an interface wrapper for ConnHooksProvider type
 type _github_com_litesql_go_ha_ConnHooksProvider struct {
-	IValue         interface{}
-	WDisableHooks  func(a0 *sql.Conn) error
-	WEnableHooks   func(a0 *sql.Conn) error
-	WRegisterHooks func(a0 driver.Conn, a1 *ha.Connector) (driver.Conn, error)
+	IValue            interface{}
+	WDisableHooks     func(a0 *sql.Conn) error
+	WEnableHooks      func(a0 *sql.Conn) error
+	WNoHooksConnector func(a0 string) (driver.Connector, error)
+	WRegisterHooks    func(a0 driver.Conn, a1 *ha.Connector) (driver.Conn, error)
 }
 
 func (W _github_com_litesql_go_ha_ConnHooksProvider) DisableHooks(a0 *sql.Conn) error {
@@ -280,6 +281,9 @@ func (W _github_com_litesql_go_ha_ConnHooksProvider) DisableHooks(a0 *sql.Conn) 
 }
 func (W _github_com_litesql_go_ha_ConnHooksProvider) EnableHooks(a0 *sql.Conn) error {
 	return W.WEnableHooks(a0)
+}
+func (W _github_com_litesql_go_ha_ConnHooksProvider) NoHooksConnector(a0 string) (driver.Connector, error) {
+	return W.WNoHooksConnector(a0)
 }
 func (W _github_com_litesql_go_ha_ConnHooksProvider) RegisterHooks(a0 driver.Conn, a1 *ha.Connector) (driver.Conn, error) {
 	return W.WRegisterHooks(a0, a1)
@@ -417,10 +421,11 @@ func (W _github_com_litesql_go_ha_SQLiteConn) PrepareContext(ctx context.Context
 
 // _github_com_litesql_go_ha_SQLiteHooksAdapter is an interface wrapper for SQLiteHooksAdapter type
 type _github_com_litesql_go_ha_SQLiteHooksAdapter struct {
-	IValue        interface{}
-	WDisableHooks func(conn ha.SQLiteConn)
-	WEnableHooks  func(conn ha.SQLiteConn, cb ha.HookCallbacks)
-	WWrapConn     func(c driver.Conn, connector *ha.Connector) (ha.SQLiteConn, error)
+	IValue            interface{}
+	WDisableHooks     func(conn ha.SQLiteConn)
+	WEnableHooks      func(conn ha.SQLiteConn, cb ha.HookCallbacks)
+	WNoHooksConnector func(dsn string) (driver.Connector, error)
+	WWrapConn         func(c driver.Conn, connector *ha.Connector) (ha.SQLiteConn, error)
 }
 
 func (W _github_com_litesql_go_ha_SQLiteHooksAdapter) DisableHooks(conn ha.SQLiteConn) {
@@ -428,6 +433,9 @@ func (W _github_com_litesql_go_ha_SQLiteHooksAdapter) DisableHooks(conn ha.SQLit
 }
 func (W _github_com_litesql_go_ha_SQLiteHooksAdapter) EnableHooks(conn ha.SQLiteConn, cb ha.HookCallbacks) {
 	W.WEnableHooks(conn, cb)
+}
+func (W _github_com_litesql_go_ha_SQLiteHooksAdapter) NoHooksConnector(dsn string) (driver.Connector, error) {
+	return W.WNoHooksConnector(dsn)
 }
 func (W _github_com_litesql_go_ha_SQLiteHooksAdapter) WrapConn(c driver.Conn, connector *ha.Connector) (ha.SQLiteConn, error) {
 	return W.WWrapConn(c, connector)
