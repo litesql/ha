@@ -14,8 +14,8 @@ import (
 	moderncsqlite "github.com/litesql/sqlite"
 )
 
-func driverBackup(ctx context.Context, db *sql.DB, w io.Writer) error {
-	return sqliteha.Backup(ctx, db, w)
+func Backup(ctx context.Context, db *sql.DB, w io.Writer) error {
+	return sqliteha.Backup(ha.ContextLocalDB(ctx, true), db, w)
 }
 
 func newConnector(dsn string, extensions []string, options ...ha.Option) (*ha.Connector, error) {

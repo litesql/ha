@@ -15,8 +15,8 @@ import (
 	sqlite3ha "github.com/litesql/go-sqlite3-hctree-ha"
 )
 
-func driverBackup(ctx context.Context, db *sql.DB, w io.Writer) error {
-	return sqlite3ha.Backup(ctx, db, w)
+func Backup(ctx context.Context, db *sql.DB, w io.Writer) error {
+	return sqlite3ha.Backup(ha.ContextLocalDB(ctx, true), db, w)
 }
 
 func newConnector(dsn string, extensions []string, options ...ha.Option) (*ha.Connector, error) {

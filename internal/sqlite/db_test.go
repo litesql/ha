@@ -837,14 +837,14 @@ func TestBackupHCTreeDatabase(t *testing.T) {
 		t.Fatalf("expected downloaded database to have standard SQLite header, got %d bytes", len(data))
 	}
 
-	// Verify no leftover temp directories remain in dir.
+	// Verify no leftover temp backup files remain in dir.
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatalf("readdir: %v", err)
 	}
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), "ha-vacuum-") {
-			t.Fatalf("unexpected leftover temp backup dir: %s", entry.Name())
+		if strings.HasPrefix(entry.Name(), "ha-") {
+			t.Fatalf("unexpected leftover temp backup file: %s", entry.Name())
 		}
 	}
 

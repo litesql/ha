@@ -13,9 +13,9 @@ require (
 	github.com/knz/bubbline v0.0.0-20251201090646-433e881e9884
 	github.com/litesql/debezium-sink v0.0.3
 	github.com/litesql/go-ha v0.18.5
-	github.com/litesql/go-sqlite-hctree-ha v0.0.2
-	github.com/litesql/go-sqlite3-hctree v0.0.1
-	github.com/litesql/go-sqlite3-hctree-ha v0.0.2
+	github.com/litesql/go-sqlite-hctree-ha v0.0.3
+	github.com/litesql/go-sqlite3-hctree v0.0.2
+	github.com/litesql/go-sqlite3-hctree-ha v0.0.3
 	github.com/litesql/mysql v0.0.4
 	github.com/litesql/postgresql v0.1.5
 	github.com/litesql/sqlite v0.0.3
@@ -39,6 +39,7 @@ require (
 	go.opentelemetry.io/otel/sdk/log v1.48.0
 	go.opentelemetry.io/otel/sdk/metric v1.48.0
 	google.golang.org/grpc v1.86.0
+	modernc.org/libc v1.83.2
 )
 
 require (
@@ -130,7 +131,6 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261208174415-ec42e8b014cb // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1 // indirect
-	modernc.org/libc v1.83.2 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.13.2 // indirect
 )

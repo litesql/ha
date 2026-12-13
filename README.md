@@ -164,7 +164,7 @@ HA supports three SQLite storage/concurrency configurations per database DSN (or
 |---|---|---|
 | **General purpose, read-heavy, single/low writer concurrency, in-memory (`-m`), or snapshots/backups required** | **WAL** (`CGO_ENABLED=1` preferred) | Add `_txlock=immediate` to avoid read-to-write upgrade deadlocks. Full SQLite compatibility (`GET /download`, `--snapshot-interval`, `VACUUM`, crash recovery, all OS/architectures). |
 | **Concurrent writers needing on-disk crash durability (`_sync=FULL` / `NORMAL`), low p99 tail latency, and online backups** | **Multiwriter** (`CGO_ENABLED=0` on `linux/amd64` or `windows/amd64`) | Use `vfs=multiwriter&mw_rebase=1&_txlock=immediate` + `--async-replication`. Delivers **up to 26.8x higher throughput** and **~400x lower p99 latency** than WAL under `_sync=FULL` via group commit, and **6x–19x lower p99 latency** under `_sync=NORMAL`. |
-| **Maximum concurrent write & read-modify-write throughput where cluster replication provides durability** | **HC-Tree** (`CGO_ENABLED=1` for peak speed; also `CGO_ENABLED=0` on POSIX) | Always pair `hctree=1` with **`_txlock=concurrent`** + `--async-replication`. Scales across CPU cores with row/key-range validation (**2.3x–5.9x faster** than WAL across concurrent updates, batch inserts, and `SELECT`+`UPDATE` transactions). |
+| **Maximum concurrent write & read-modify-write throughput where cluster replication provides durability** | **HC-Tree** (`CGO_ENABLED=1` for peak speed; also `CGO_ENABLED=0` on POSIX) | Pair `hctree=1` with `--async-replication` (`BEGIN CONCURRENT` is used automatically; `_txlock=concurrent` may also be set explicitly). Scales across CPU cores with row/key-range validation (**2.3x–5.9x faster** than WAL across concurrent updates, batch inserts, and `SELECT`+`UPDATE` transactions). |
 
 **Cross-cutting best practices for concurrent writes (`multiwriter` & `hctree`):**
 - **Always enable `--async-replication` (or `2pcPeers`) when replicating**: SQLite invokes commit hooks *before* snapshot conflict validation completes. `--async-replication` persists changesets into an internal transactional outbox (`ha_outbox` with sharded 63-bit rowids) inside the same SQLite transaction so `SQLITE_BUSY_SNAPSHOT` rollbacks never publish aborted changesets to NATS.
@@ -218,7 +218,7 @@ Useful `multiwriter` URI parameters:
 
 #### 3. HC-Tree (`hctree=1`)
 
-Supported on Linux and macOS in both `CGO_ENABLED=1` builds (official Docker image / `make build` — fastest) and `CGO_ENABLED=0` builds. **`hctree=1` must be present when the database file is first created**, and **`_txlock=concurrent` must be set on every open** so transactions use `BEGIN CONCURRENT`:
+Supported on Linux and macOS in both `CGO_ENABLED=1` builds (official Docker image / `make build` — fastest) and `CGO_ENABLED=0` builds. **`hctree=1` must be present when the database file is first created**; HA's driver automatically runs write transactions and autocommit writes on HC-Tree databases with `BEGIN CONCURRENT` (`_txlock=concurrent` can also be set explicitly):
 
 ```bash
 # CGO build (recommended for highest throughput) or Docker image
@@ -282,7 +282,7 @@ Compiling with `CGO_ENABLED=1` removes pure-Go `libc` translation overhead and d
 | **Mixed 80% Read / 20% Write** | 16 | 42,438 ops/s (p99 8.27ms) | **98,500 ops/s** (p99 **2.98ms**) | **2.3x** (**2.8x lower p99**) |
 | **Hot-Row Contention** (4 rows) | 16 | 20,544 tx/s (p99 18.33ms) | **47,279 tx/s** (p99 **4.22ms**) | **2.3x** (**4.3x lower p99**) |
 
-**Why `_txlock=concurrent` is critical for HC-Tree:** Without `_txlock=concurrent` (`hctree=1&_timeout=5000`), `database/sql` starts transactions with plain `BEGIN`, which collects no key-validation data in HC-Tree and forces commits to abort whenever any concurrent writer commits — dropping 16-writer `BatchInsert20` throughput from **15,279 tx/s** down to **2,366 tx/s** (**6.5x slower**, p99 `87.5ms`).
+**Automatic `BEGIN CONCURRENT` on HC-Tree:** Both Pure-Go and CGO drivers automatically detect HC-Tree databases and execute write transactions and autocommit writes with `BEGIN CONCURRENT` even when `_txlock=concurrent` is omitted from the DSN — sustaining ~`15,175 tx/s` (`CGO_ENABLED=0`) and ~`14,081 tx/s` (`CGO_ENABLED=1`) on 16-writer `BatchInsert20` (vs. ~`2,155 tx/s` with plain `BEGIN`).
 
 ---
 
@@ -296,7 +296,7 @@ Compiling with `CGO_ENABLED=1` removes pure-Go `libc` translation overhead and d
 | **Concurrent Writers** | No (serialized write lock) | Yes (page-level MVCC + row rebase) | Yes (row & key-range MVCC) |
 | **Crash / Power-Loss Recovery** | Yes (`-wal` replay) | Yes (`-mw` log replay; `_sync=FULL` group commit) | **No** (unclean OS/process crash can corrupt local DB) |
 | **Database Download** (`GET /download`, `GET /databases/{id}`) | Yes | Yes (must run on a non-writing connection) | Yes (exports standard SQLite DB via `VACUUM INTO`) |
-| **JetStream Snapshots** (`--snapshot-interval`, `/snapshot`) | Yes | Yes | **No** (unsupported; crashes CGO `sqlite3_serialize`) |
+| **JetStream Snapshots** (`--snapshot-interval`, `/snapshot`) | Yes | Yes | Export only (`VACUUM INTO`; `--from-latest-snapshot` restores stock SQLite) |
 | **In-Memory Mode (`-m` / `--memory`)** | Yes (`vfs=memdb`) | No (`vfs=memdb` overrides VFS) | No |
 | **Multi-Process File Access** | Yes | Yes (requires `mw_mp=1`) | **No** (single OS process only) |
 | **Standard `sqlite3` File Format** | Yes | Yes (after clean close / compaction) | **No** (`Hctree database` header + `-pagemap` sidecars) |
@@ -323,8 +323,8 @@ Compiling with `CGO_ENABLED=1` removes pure-Go `libc` translation overhead and d
 
 #### 3. HC-Tree Limitations
 - **Experimental prototype — no crash or power-loss recovery**: HC-Tree does not maintain a crash-recovery WAL/rollback journal on disk. An OS crash, `SIGKILL`, or power outage can corrupt the local database (`<db>`, `<db>-pagemap`, `<db>-log-*`). Use HC-Tree only when NATS JetStream cluster replication can rebuild or replace a failed node.
-- **JetStream snapshots are unsupported (`/download` uses `VACUUM INTO`)**: SQLite's Online Backup API (`sqlite3_backup_*`) and `sqlite3_serialize()` do **not** work on HC-Tree databases. `GET /download` (and `GET /databases/{id}`) exports HC-Tree databases as standard single-file SQLite databases via `VACUUM INTO`, whereas `--snapshot-interval`, `--from-latest-snapshot`, and `POST /snapshot` remain unsupported on `hctree=1` databases (in `CGO_ENABLED=1` builds, invoking `Backup`/`Serialize` on an HC-Tree database causes a `SIGSEGV`).
-- **Creation-time format & mandatory `_txlock=concurrent`**: `hctree=1` only formats a brand-new database file (opening an existing stock SQLite file with `hctree=1` keeps it as stock SQLite). Every HC-Tree DSN must include `_txlock=concurrent` so write transactions execute `BEGIN CONCURRENT`.
+- **Backup & snapshot format (`/download` & `/snapshot` use `VACUUM INTO`)**: SQLite's Online Backup API (`sqlite3_backup_*`) and `sqlite3_serialize()` do **not** work on HC-Tree databases. `GET /download`, `GET /databases/{id}`, `POST /snapshot`, and `--snapshot-interval` export HC-Tree databases as standard single-file SQLite databases via `VACUUM INTO`. Because snapshots are stored in stock SQLite format, `--from-latest-snapshot` restores a stock SQLite file rather than an HC-Tree database.
+- **Creation-time format & `BEGIN CONCURRENT`**: `hctree=1` only formats a brand-new database file (opening an existing stock SQLite file with `hctree=1` keeps it as stock SQLite). Write transactions and autocommit writes automatically execute `BEGIN CONCURRENT` unless overridden by a different explicit `_txlock` mode.
 - **Requires `--async-replication` or 2PC for cluster replication**: Same commit-hook ordering constraint as multiwriter on `SQLITE_BUSY_SNAPSHOT` validation failures.
 - **Single-process & POSIX-only**: All connections to an HC-Tree database must reside in the **same OS process** (no external CLI/worker process sharing, and stock `sqlite3` tools cannot read the `Hctree database` file format). Supported on POSIX systems (Linux/macOS) only — not supported on Windows.
 - **SQL & memory constraints**: In-place `VACUUM` is a no-op (`VACUUM INTO` is supported), `PRAGMA locking_mode` is a no-op, and `BEGIN EXCLUSIVE` behaves like plain `BEGIN`. A transaction cannot commit while an unfinalized `SELECT` cursor is open on the same connection. Very large transactions that exceed available RAM (e.g., large `CREATE INDEX` builds) are inefficient, and any DDL statement fails validation if another client writes concurrently.
