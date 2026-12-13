@@ -19,7 +19,7 @@ require (
 	github.com/litesql/mysql v0.0.4
 	github.com/litesql/postgresql v0.1.5
 	github.com/litesql/sqlite v0.0.3
-	github.com/litesql/sqlite-hctree-multiwriter v0.7.7
+	github.com/litesql/sqlite-hctree-multiwriter v0.7.8
 	github.com/microsoft/go-mssqldb v1.12.0
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/nats-io/nats-server/v2 v2.15.3

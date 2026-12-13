@@ -43,8 +43,8 @@ HA is a highly available SQLite cluster powered by an embedded NATS JetStream se
 Download the latest release from [GitHub Releases](https://github.com/litesql/ha/releases/latest).
 
 > **Note (Release Binaries vs. Docker Image)**:
-> - **Pre-built release binaries** are compiled with `CGO_ENABLED=0` (using the pure-Go SQLite driver). They are self-contained and portable, use `_pragma=...` DSN options by default, include the built-in `multiwriter` VFS on `linux/amd64` and `windows/amd64`, support `hctree=1` on POSIX platforms, and do **not** support loading dynamic SQLite C extensions (`--extensions`).
-> - **Official Docker images** (`ghcr.io/litesql/ha`) and source builds with `CGO_ENABLED=1` use the CGO SQLite driver (`go-sqlite3-hctree`), use `_timeout=5000&_journal=WAL&_sync=NORMAL` DSN options by default, support `hctree=1` and dynamic SQLite extensions via `--extensions`, and do **not** bundle the pure-Go `multiwriter` VFS.
+> - **Pre-built release binaries** are compiled with `CGO_ENABLED=0` (using the pure-Go SQLite driver). They are self-contained and portable, use `_pragma=...` DSN options by default, include the built-in `multiwriter` VFS on `linux`, `darwin`, and `windows` (`amd64`/`arm64`), support `hctree=1` on POSIX platforms, and do **not** support loading dynamic SQLite C extensions (`--extensions`).
+> - **Official Docker images** (`ghcr.io/litesql/ha`) and source builds with `CGO_ENABLED=1` use the CGO SQLite driver (`go-sqlite3-hctree`), use `_timeout=5000&_journal=WAL&_sync=NORMAL` DSN options by default, include the built-in `multiwriter` VFS (`sqlite-hctree-multiwriter/cgo`), and support `hctree=1` as well as dynamic SQLite extensions via `--extensions`.
 
 ### Build from Source
 
@@ -163,8 +163,8 @@ HA supports three SQLite storage/concurrency configurations per database DSN (or
 | Workload / Requirement | Recommended Engine | Key Settings & Why |
 |---|---|---|
 | **General purpose, read-heavy, single/low writer concurrency, or in-memory (`-m`)** | **WAL** (`CGO_ENABLED=1` preferred) | Add `_txlock=immediate` to avoid read-to-write upgrade deadlocks. Full SQLite compatibility (`GET /download`, `--snapshot-interval`, `VACUUM`, crash recovery, all OS/architectures). |
-| **Concurrent writers needing on-disk crash durability (`_sync=FULL` / `NORMAL`), low p99 tail latency, and online backups** | **Multiwriter** (`CGO_ENABLED=0` on `linux/amd64` or `windows/amd64`) | Use `vfs=multiwriter&mw_rebase=1&_txlock=immediate` + `--async-replication`. Delivers **up to 26.8x higher throughput** and **~400x lower p99 latency** than WAL under `_sync=FULL` via group commit, and **6x–19x lower p99 latency** under `_sync=NORMAL`. |
-| **Maximum concurrent write & read-modify-write throughput where cluster replication provides durability** | **HC-Tree** (`CGO_ENABLED=1` for peak speed; also `CGO_ENABLED=0` on POSIX) | Pair `hctree=1` with `--async-replication` (`BEGIN CONCURRENT` is used automatically; `_txlock=concurrent` may also be set explicitly). Scales across CPU cores with row/key-range validation (**2.3x–5.9x faster** than WAL across concurrent updates, batch inserts, and `SELECT`+`UPDATE` transactions). |
+| **Concurrent writers needing on-disk crash durability (`_sync=FULL` / `NORMAL`), low p99 tail latency, and online backups** | **Multiwriter** (`CGO_ENABLED=1` & `0`) | Use `vfs=multiwriter&mw_rebase=1&_txlock=immediate` + `--async-replication`. Delivers **up to 21x higher throughput** and **~364x lower p99 latency** than WAL under `_sync=FULL` via group commit, **up to 1.6x higher throughput** (**8x–15x lower p99**) on shared-page updates with `mw_rebase=1`, and **up to 2.3x higher throughput** on replicated writes (`w=4`). |
+| **Maximum concurrent write & read-modify-write throughput where cluster replication provides durability** | **HC-Tree** (`CGO_ENABLED=1` for peak speed; also `CGO_ENABLED=0` on POSIX) | Pair `hctree=1` with `--async-replication` (`BEGIN CONCURRENT` is used automatically; `_txlock=concurrent` may also be set explicitly). Scales across CPU cores with row/key-range validation (**1.9x–5.7x faster** than WAL across concurrent updates, batch inserts, replicated writes, and `SELECT`+`UPDATE` transactions). |
 
 **Cross-cutting best practices for concurrent writes (`multiwriter` & `hctree`):**
 - **Always enable `--async-replication` (or `2pcPeers`) when replicating**: SQLite invokes commit hooks *before* snapshot conflict validation completes. `--async-replication` persists changesets into an internal transactional outbox (`ha_outbox` with sharded 63-bit rowids) inside the same SQLite transaction so `SQLITE_BUSY_SNAPSHOT` rollbacks never publish aborted changesets to NATS.
@@ -195,11 +195,11 @@ CREATE DATABASE "orders.db?_journal=WAL&_sync=NORMAL&_timeout=5000&_txlock=immed
 
 #### 2. Multiwriter (`vfs=multiwriter`)
 
-Build with `CGO_ENABLED=0` (or use the pre-built GitHub Release binary for those targets), enable `--async-replication`, and pass `vfs=multiwriter&mw_rebase=1&_txlock=immediate`:
+Supported in both `CGO_ENABLED=1` builds (official Docker image / `go build`) and `CGO_ENABLED=0` builds (pre-built GitHub Release binaries on `linux`, `darwin`, and `windows` `amd64`/`arm64`). Enable `--async-replication` and pass `vfs=multiwriter&mw_rebase=1&_txlock=immediate`:
 
 ```bash
-# Build pure-Go binary with built-in multiwriter VFS (linux/amd64 or windows/amd64)
-CGO_ENABLED=0 go build -o ha .
+# CGO build (or official Docker image) or Pure-Go build (CGO_ENABLED=0)
+CGO_ENABLED=1 go build -o ha .
 
 # Start node with multiwriter + row-level rebase + async outbox replication
 ha -n node1 \
@@ -247,48 +247,61 @@ VACUUM main INTO 'file:/path/to/new.db?hctree=1';
 
 Benchmarks were executed through HA's `internal/sqlite` engine (including HA's transaction management and busy-backoff retry path) on Linux `x86_64` (Intel Core i7-8665U, 4 cores / 8 threads, NVMe SSD `ext4`, Go 1.27.3). All runs completed with **0 errors**.
 
-#### Pure-Go (`CGO_ENABLED=0`) — All 3 Configurations Head-to-Head
+#### CGO (`CGO_ENABLED=1` / Docker Image) — All 3 Configurations Head-to-Head
 
-| Workload | Writers | WAL (`_txlock=immediate`) | Multiwriter (`mw_rebase=1`) | HC-Tree (`_txlock=concurrent`) | Best Gain vs. WAL |
+Compiling with `CGO_ENABLED=1` removes pure-Go `libc` translation overhead and delivers the highest peak throughput across WAL, Multiwriter (shared-page rebase, moderate concurrency, and `_sync=FULL` group commit), and HC-Tree:
+
+| Workload (`CGO_ENABLED=1`) | Writers | WAL (`_txlock=immediate`) | Multiwriter (`mw_rebase=1`) | HC-Tree (`_txlock=concurrent`) | Best Gain vs. WAL |
 |---|---:|---:|---:|---:|---|
-| **Disjoint Updates** (10k rows, `_sync=NORMAL`) | 1 | **17,099 tx/s** (p99 0.08ms) | 8,988 tx/s (p99 0.18ms) | 13,649 tx/s (p99 0.13ms) | WAL 1.25x faster at `w=1` |
-| **Disjoint Updates** (10k rows, `_sync=NORMAL`) | 4 | 17,292 tx/s (p99 3.12ms) | 24,474 tx/s\* (p99 0.39ms) | **39,275 tx/s** (p99 **0.27ms**) | **HC-Tree 2.3x** (Multiwriter 1.4x) |
-| **Disjoint Updates** (10k rows, `_sync=NORMAL`) | 16 | 15,118 tx/s (p99 18.47ms) | 14,372 tx/s\* (p99 **1.62ms**) | **51,852 tx/s** (p99 4.90ms) | **HC-Tree 3.4x**; MW **11.4x lower p99** |
-| **Disjoint Updates** (10k rows, `_sync=NORMAL`) | 32 | 14,205 tx/s (p99 53.47ms) | 15,193 tx/s (p99 **2.74ms**) | **54,993 tx/s** (p99 11.62ms) | **HC-Tree 3.9x**; MW **19.5x lower p99** |
-| **Shared-Page Updates** (64 rows on 1 leaf page) | 4 | 16,946 tx/s (p99 3.17ms) | 14,924 tx/s (p99 0.63ms) | **43,947 tx/s** (p99 **0.26ms**) | **HC-Tree 2.6x** (**12.2x lower p99**) |
-| **Shared-Page Updates** (64 rows on 1 leaf page) | 16 | 16,057 tx/s (p99 18.42ms) | 18,264 tx/s (p99 **2.79ms**) | **55,578 tx/s** (p99 4.75ms) | **HC-Tree 3.5x**; MW **6.6x lower p99** |
-| **Shared-Page Updates** (64 rows on 1 leaf page) | 32 | 15,298 tx/s (p99 53.47ms) | 21,995 tx/s (p99 **3.63ms**) | **56,015 tx/s** (p99 10.03ms) | **HC-Tree 3.7x**; MW **14.7x lower p99** |
-| **Read-Modify-Write Tx** (`SELECT` + `UPDATE`) | 16 | 6,717 tx/s (p99 36.20ms) | 7,198 tx/s\* (p99 10.98ms) | **38,257 tx/s** (p99 **6.75ms**) | **HC-Tree 5.7x** (**5.4x lower p99**) |
-| **Read-Modify-Write Tx** (`SELECT` + `UPDATE`) | 32 | 6,646 tx/s (p99 103.75ms) | 6,266 tx/s\* (p99 26.60ms) | **38,017 tx/s** (p99 **18.96ms**) | **HC-Tree 5.7x** (**5.5x lower p99**) |
-| **Batch Inserts** (20 rows/tx, sharded PKs) | 4 | 4,986 tx/s (p99 8.50ms) | 8,217 tx/s (p99 2.27ms) | **12,196 tx/s** (p99 **0.74ms**) | **HC-Tree 2.4x** (Multiwriter 1.6x) |
-| **Batch Inserts** (20 rows/tx, sharded PKs) | 16 | 4,956 tx/s (p99 56.41ms) | 4,918 tx/s\* (p99 17.35ms) | **15,279 tx/s** (p99 **13.42ms**) | **HC-Tree 3.1x** (306k rows/s) |
-| **Mixed 80% Read / 20% Write** | 16 | 45,268 ops/s (p99 6.20ms) | 59,010 ops/s (p99 **2.27ms**) | **89,624 ops/s** (p99 2.56ms) | **HC-Tree 2.0x** (Multiwriter 1.3x) |
-| **Mixed 80% Read / 20% Write** | 32 | 47,426 ops/s (p99 11.34ms) | 58,840 ops/s (p99 **5.13ms**) | **85,946 ops/s** (p99 6.79ms) | **HC-Tree 1.8x** (Multiwriter 1.2x) |
-| **Hot-Row Contention** (all writers on 4 rows) | 16 | 16,349 tx/s (p99 18.40ms) | 9,395 tx/s\* (p99 9.10ms) | **36,988 tx/s** (p99 **5.70ms**) | **HC-Tree 2.3x** (**3.2x lower p99**) |
-| **Crash-Durable Updates** (`_sync=FULL`, 10k rows) | 16 | 403 tx/s (p99 1,032ms) | **2,187 tx/s** (p99 **29.23ms**) | *N/A (no crash recovery)* | **Multiwriter 5.4x** (**35x lower p99**) |
-| **Crash-Durable Updates** (`_sync=FULL`, 10k rows) | 32 | 277 tx/s (p99 2,560ms) | **7,419 tx/s** (p99 **6.47ms**) | *N/A (no crash recovery)* | **Multiwriter 26.8x** (**396x lower p99**) |
-| **Replicated Cluster Writes** (`--async-replication`) | 4 | 5,494 tx/s (p99 4.57ms) | 11,410 tx/s (p99 1.01ms) | **24,185 tx/s** (p99 **0.28ms**) | **HC-Tree 4.4x** (Multiwriter 2.1x) |
-| **Replicated Cluster Writes** (`--async-replication`) | 16 | 5,092 tx/s (p99 78.73ms) | 9,380 tx/s (p99 **8.82ms**) | **29,771 tx/s** (p99 11.54ms) | **HC-Tree 5.8x** (Multiwriter 1.8x) |
-| **Replicated Cluster Writes** (`--async-replication`) | 32 | 5,368 tx/s (p99 105.93ms) | 7,621 tx/s (p99 **19.54ms**) | **29,768 tx/s** (p99 26.85ms) | **HC-Tree 5.5x** (Multiwriter 1.4x) |
+| **Disjoint Updates** (10k rows, `_sync=NORMAL`) | 1 | **22,104 tx/s** (p99 0.07ms) | 13,542 tx/s\* (p99 0.14ms) | 18,027 tx/s (p99 0.12ms) | WAL 1.23x faster at `w=1` |
+| **Disjoint Updates** (10k rows, `_sync=NORMAL`) | 4 | 22,164 tx/s (p99 2.96ms) | 33,040 tx/s\* (p99 0.40ms) | **49,339 tx/s** (p99 **0.28ms**) | **HC-Tree 2.2x** (Multiwriter 1.5x) |
+| **Disjoint Updates** (10k rows, `_sync=NORMAL`) | 16 | 20,074 tx/s (p99 18.32ms) | 4,931 tx/s (p99 5.10ms) | **61,352 tx/s** (p99 **4.51ms**) | **HC-Tree 3.1x** (**4.1x lower p99**) |
+| **Disjoint Updates** (10k rows, `_sync=NORMAL`) | 32 | 19,107 tx/s (p99 33.49ms) | 4,868 tx/s (p99 9.69ms) | **62,416 tx/s** (p99 **8.58ms**) | **HC-Tree 3.3x** (**3.9x lower p99**) |
+| **Shared-Page Updates** (64 rows on 1 leaf page) | 4 | 19,640 tx/s (p99 3.08ms) | 22,413 tx/s (p99 0.38ms) | **51,443 tx/s** (p99 **0.26ms**) | **HC-Tree 2.6x** (MW 1.1x; **8.2x lower p99**) |
+| **Shared-Page Updates** (64 rows on 1 leaf page) | 16 | 18,831 tx/s (p99 18.37ms) | 28,840 tx/s (p99 **1.85ms**) | **60,777 tx/s** (p99 4.51ms) | **HC-Tree 3.2x**; MW **1.5x** (**10.0x lower p99**) |
+| **Shared-Page Updates** (64 rows on 1 leaf page) | 32 | 18,042 tx/s (p99 33.51ms) | 28,046 tx/s (p99 **4.10ms**) | **60,841 tx/s** (p99 9.91ms) | **HC-Tree 3.4x**; MW **1.6x** (**8.2x lower p99**) |
+| **Read-Modify-Write Tx** (`SELECT` + `UPDATE`) | 16 | 7,667 tx/s (p99 53.51ms) | 4,585 tx/s (p99 **6.01ms**) | **40,561 tx/s** (p99 6.36ms) | **HC-Tree 5.3x**; MW **8.9x lower p99** |
+| **Read-Modify-Write Tx** (`SELECT` + `UPDATE`) | 32 | 8,248 tx/s (p99 78.60ms) | 4,600 tx/s (p99 **10.38ms**) | **41,120 tx/s** (p99 13.58ms) | **HC-Tree 5.0x**; MW **7.6x lower p99** |
+| **Batch Inserts** (20 rows/tx, sharded PKs) | 4 | 4,652 tx/s (p99 8.54ms) | 8,437 tx/s (p99 2.72ms) | **10,744 tx/s** (p99 **0.99ms**) | **HC-Tree 2.3x** (Multiwriter 1.8x) |
+| **Batch Inserts** (20 rows/tx, sharded PKs) | 16 | 4,767 tx/s (p99 54.03ms) | 4,945 tx/s (p99 23.03ms) | **11,551 tx/s** (p99 **12.77ms**) | **HC-Tree 2.4x** (231k rows/s) |
+| **Mixed 80% Read / 20% Write** | 16 | 46,461 ops/s (p99 5.62ms) | 31,288 ops/s\* (p99 5.31ms) | **101,581 ops/s** (p99 **2.91ms**) | **HC-Tree 2.2x** (**1.9x lower p99**) |
+| **Mixed 80% Read / 20% Write** | 32 | 49,293 ops/s (p99 10.24ms) | 27,759 ops/s (p99 11.23ms) | **108,674 ops/s** (p99 **6.35ms**) | **HC-Tree 2.2x** (**1.6x lower p99**) |
+| **Hot-Row Contention** (all writers on 4 rows) | 16 | 19,081 tx/s (p99 18.36ms) | 9,417 tx/s (p99 8.88ms) | **36,692 tx/s** (p99 **5.62ms**) | **HC-Tree 1.9x** (**3.3x lower p99**) |
+| **Crash-Durable Updates** (`_sync=FULL`, 10k rows) | 16 | 541 tx/s (p99 730.83ms) | **4,754 tx/s** (p99 **5.57ms**) | *N/A (no crash recovery)* | **Multiwriter 8.8x** (**131x lower p99**) |
+| **Crash-Durable Updates** (`_sync=FULL`, 10k rows) | 32 | 390 tx/s (p99 2,432ms) | **8,195 tx/s** (p99 **6.67ms**) | *N/A (no crash recovery)* | **Multiwriter 21.0x** (**364x lower p99**) |
+| **Replicated Cluster Writes** (`--async-replication`) | 4 | 5,644 tx/s (p99 3.94ms) | 13,147 tx/s (p99 1.63ms) | **24,360 tx/s** (p99 **0.39ms**) | **HC-Tree 4.3x** (Multiwriter 2.3x) |
+| **Replicated Cluster Writes** (`--async-replication`) | 16 | 6,449 tx/s (p99 33.57ms) | 3,717 tx/s\* (p99 11.20ms) | **33,034 tx/s** (p99 **8.43ms**) | **HC-Tree 5.1x** (**4.0x lower p99**) |
+| **Replicated Cluster Writes** (`--async-replication`) | 32 | 6,720 tx/s (p99 103.73ms) | 3,978 tx/s\* (p99 20.32ms) | **32,971 tx/s** (p99 **17.49ms**) | **HC-Tree 4.9x** (**5.9x lower p99**) |
 
-*\*Base `vfs=multiwriter` (without `mw_rebase=1`) is slightly faster when pages rarely collide or when transactions contain `SELECT` statements (`25,463 tx/s` at `w=4` disjoint updates, `7,552 tx/s` on `ReadModifyWriteTx`, `10,294 tx/s` on `HotRow4Contention`). When distinct rows share 4 KB leaf pages, enabling `mw_rebase=1` boosts throughput by **2.2x–2.6x** (`21,995` vs. `9,980 tx/s` on `SharedPageUpdate` at `w=32`, and `58,840` vs. `22,881 ops/s` on `Mixed80Read20Write` at `w=32`).*
+#### Pure-Go (`CGO_ENABLED=0` / Release Binaries) — All 3 Configurations Head-to-Head
 
-#### CGO (`CGO_ENABLED=1` / Docker Image) — WAL vs. HC-Tree
+| Workload (`CGO_ENABLED=0`) | Writers | WAL (`_txlock=immediate`) | Multiwriter (`mw_rebase=1`) | HC-Tree (`_txlock=concurrent`) | Best Gain vs. WAL |
+|---|---:|---:|---:|---:|---|
+| **Disjoint Updates** (10k rows, `_sync=NORMAL`) | 1 | **18,697 tx/s** (p99 0.07ms) | 10,629 tx/s (p99 0.19ms) | 15,005 tx/s (p99 0.14ms) | WAL 1.25x faster at `w=1` |
+| **Disjoint Updates** (10k rows, `_sync=NORMAL`) | 4 | 18,235 tx/s (p99 3.22ms) | 25,512 tx/s (p99 0.39ms) | **42,405 tx/s** (p99 **0.28ms**) | **HC-Tree 2.3x** (Multiwriter 1.4x) |
+| **Disjoint Updates** (10k rows, `_sync=NORMAL`) | 16 | 17,366 tx/s (p99 18.38ms) | 15,349 tx/s (p99 **1.48ms**) | **54,231 tx/s** (p99 4.25ms) | **HC-Tree 3.1x**; MW **12.4x lower p99** |
+| **Disjoint Updates** (10k rows, `_sync=NORMAL`) | 32 | 15,097 tx/s (p99 35.19ms) | 14,282 tx/s (p99 **3.01ms**) | **51,910 tx/s** (p99 9.82ms) | **HC-Tree 3.4x**; MW **11.7x lower p99** |
+| **Shared-Page Updates** (64 rows on 1 leaf page) | 4 | 14,454 tx/s (p99 3.23ms) | 13,554 tx/s (p99 0.70ms) | **40,191 tx/s** (p99 **0.29ms**) | **HC-Tree 2.8x** (**11.3x lower p99**) |
+| **Shared-Page Updates** (64 rows on 1 leaf page) | 16 | 15,359 tx/s (p99 18.43ms) | 18,138 tx/s (p99 **2.15ms**) | **52,223 tx/s** (p99 4.65ms) | **HC-Tree 3.4x**; MW **8.6x lower p99** |
+| **Shared-Page Updates** (64 rows on 1 leaf page) | 32 | 14,522 tx/s (p99 53.49ms) | 20,805 tx/s (p99 **3.46ms**) | **52,521 tx/s** (p99 9.66ms) | **HC-Tree 3.6x**; MW **15.5x lower p99** |
+| **Read-Modify-Write Tx** (`SELECT` + `UPDATE`) | 16 | 6,270 tx/s (p99 53.57ms) | 14,157 tx/s (p99 **1.68ms**) | **35,565 tx/s** (p99 6.70ms) | **HC-Tree 5.7x**; MW **2.3x** (**31.8x lower p99**) |
+| **Read-Modify-Write Tx** (`SELECT` + `UPDATE`) | 32 | 6,988 tx/s (p99 103.69ms) | 13,876 tx/s (p99 **3.11ms**) | **36,111 tx/s** (p99 15.52ms) | **HC-Tree 5.2x**; MW **2.0x** (**33.3x lower p99**) |
+| **Batch Inserts** (20 rows/tx, sharded PKs) | 4 | 4,435 tx/s (p99 8.58ms) | 7,214 tx/s (p99 2.37ms) | **9,964 tx/s** (p99 **0.91ms**) | **HC-Tree 2.2x** (Multiwriter 1.6x) |
+| **Batch Inserts** (20 rows/tx, sharded PKs) | 16 | 4,392 tx/s (p99 54.01ms) | 4,152 tx/s\* (p99 21.85ms) | **12,510 tx/s** (p99 **17.89ms**) | **HC-Tree 2.8x** (250k rows/s) |
+| **Mixed 80% Read / 20% Write** | 16 | 48,193 ops/s (p99 4.74ms) | 45,871 ops/s (p99 3.63ms) | **86,736 ops/s** (p99 **2.46ms**) | **HC-Tree 1.8x** (**1.9x lower p99**) |
+| **Mixed 80% Read / 20% Write** | 32 | 49,563 ops/s (p99 9.00ms) | 43,337 ops/s (p99 8.30ms) | **88,598 ops/s** (p99 **5.84ms**) | **HC-Tree 1.8x** (**1.5x lower p99**) |
+| **Hot-Row Contention** (all writers on 4 rows) | 16 | 15,403 tx/s (p99 18.43ms) | 10,445 tx/s (p99 **4.61ms**) | **32,797 tx/s** (p99 6.00ms) | **HC-Tree 2.1x**; MW **4.0x lower p99** |
+| **Crash-Durable Updates** (`_sync=FULL`, 10k rows) | 16 | 511 tx/s (p99 831.55ms) | **4,453 tx/s** (p99 **5.12ms**) | *N/A (no crash recovery)* | **Multiwriter 8.7x** (**162x lower p99**) |
+| **Crash-Durable Updates** (`_sync=FULL`, 10k rows) | 32 | 473 tx/s (p99 1,832ms) | **7,565 tx/s** (p99 **6.41ms**) | *N/A (no crash recovery)* | **Multiwriter 16.0x** (**286x lower p99**) |
+| **Replicated Cluster Writes** (`--async-replication`) | 4 | 4,907 tx/s (p99 8.41ms) | 11,520 tx/s (p99 1.02ms) | **21,884 tx/s** (p99 **0.40ms**) | **HC-Tree 4.5x** (Multiwriter 2.3x) |
+| **Replicated Cluster Writes** (`--async-replication`) | 16 | 5,558 tx/s (p99 53.68ms) | 8,511 tx/s (p99 **8.67ms**) | **28,295 tx/s** (p99 9.35ms) | **HC-Tree 5.1x** (Multiwriter 1.5x) |
+| **Replicated Cluster Writes** (`--async-replication`) | 32 | 5,385 tx/s (p99 104.59ms) | 7,437 tx/s (p99 **17.31ms**) | **29,010 tx/s** (p99 21.08ms) | **HC-Tree 5.4x** (Multiwriter 1.4x) |
 
-Compiling with `CGO_ENABLED=1` removes pure-Go `libc` translation overhead and delivers the highest absolute single-node throughput:
+*\*Base `vfs=multiwriter` (without `mw_rebase=1`) is slightly faster when pages rarely collide or when multi-statement transactions bypass rebase (`34,188` vs. `33,040 tx/s` at `w=4` CGO disjoint updates, `5,558` vs. `3,717 tx/s` at `w=16` CGO replicated writes). When distinct rows share 4 KB leaf pages, enabling `mw_rebase=1` boosts throughput by **1.7x–2.9x** (`28,046` vs. `9,740 tx/s` on CGO `SharedPageUpdate` at `w=32`, `20,805` vs. `9,338 tx/s` on Pure-Go `SharedPageUpdate` at `w=32`, and `13,147` vs. `7,846 tx/s` on CGO `ReplicatedAsync` at `w=4`).*
 
-| Workload (`CGO_ENABLED=1`) | Writers | WAL (`_txlock=immediate`) | HC-Tree (`_txlock=concurrent`) | Gain vs. WAL |
-|---|---:|---:|---:|---|
-| **Disjoint Updates** (10k rows) | 1 | **19,898 tx/s** (p99 0.08ms) | 16,696 tx/s (p99 0.12ms) | 0.84x |
-| **Disjoint Updates** (10k rows) | 16 | 18,652 tx/s (p99 18.38ms) | **58,957 tx/s** (p99 **4.96ms**) | **3.2x** (**3.7x lower p99**) |
-| **Disjoint Updates** (10k rows) | 32 | 16,791 tx/s (p99 33.91ms) | **64,124 tx/s** (p99 **10.03ms**) | **3.8x** (**3.4x lower p99**) |
-| **Shared-Page Updates** | 16 | 19,543 tx/s (p99 18.33ms) | **68,982 tx/s** (p99 **4.42ms**) | **3.5x** (**4.1x lower p99**) |
-| **Read-Modify-Write Tx** (`SELECT` + `UPDATE`) | 16 | 7,843 tx/s (p99 33.55ms) | **45,937 tx/s** (p99 **6.12ms**) | **5.9x** (**5.5x lower p99**) |
-| **Batch Inserts** (20 rows/tx) | 16 | 4,956 tx/s (p99 54.09ms) | **14,641 tx/s** (p99 **9.13ms**) | **3.0x** (293k rows/s) |
-| **Mixed 80% Read / 20% Write** | 16 | 42,438 ops/s (p99 8.27ms) | **98,500 ops/s** (p99 **2.98ms**) | **2.3x** (**2.8x lower p99**) |
-| **Hot-Row Contention** (4 rows) | 16 | 20,544 tx/s (p99 18.33ms) | **47,279 tx/s** (p99 **4.22ms**) | **2.3x** (**4.3x lower p99**) |
+**CGO vs. Pure-Go on `vfs=multiwriter`:** `CGO_ENABLED=1` delivers higher `multiwriter` throughput when concurrency matches hardware threads (`33,040` vs. `25,512 tx/s` at `w=4`), when `mw_rebase=1` coalesces shared-page writes (`28,840` vs. `18,138 tx/s` at `w=16`), and under `_sync=FULL` group commit (`8,195` vs. `7,565 tx/s` at `w=32`). On `_sync=NORMAL` workloads where un-paced writers (`w=16–32`) exceed the 8 CPU hardware threads (`MW_ADMIT=0`), Pure-Go's `GOMAXPROCS` scheduler avoids OS-thread lock contention (`15,349` vs. `4,931 tx/s` on `DisjointUpdate` and `14,157` vs. `4,585 tx/s` on `ReadModifyWriteTx` at `w=16`).
 
-**Automatic `BEGIN CONCURRENT` on HC-Tree:** Both Pure-Go and CGO drivers automatically detect HC-Tree databases and execute write transactions and autocommit writes with `BEGIN CONCURRENT` even when `_txlock=concurrent` is omitted from the DSN — sustaining ~`15,175 tx/s` (`CGO_ENABLED=0`) and ~`14,081 tx/s` (`CGO_ENABLED=1`) on 16-writer `BatchInsert20` (vs. ~`2,155 tx/s` with plain `BEGIN`).
+**Automatic `BEGIN CONCURRENT` on HC-Tree:** Both Pure-Go and CGO drivers automatically detect HC-Tree databases and execute write transactions and autocommit writes with `BEGIN CONCURRENT` even when `_txlock=concurrent` is omitted from the DSN — sustaining ~`12,038 tx/s` (`CGO_ENABLED=1`) and ~`12,383 tx/s` (`CGO_ENABLED=0`) on 16-writer `BatchInsert20` (vs. ~`2,155 tx/s` with plain `BEGIN`).
 
 ---
 
@@ -298,7 +311,7 @@ Compiling with `CGO_ENABLED=1` removes pure-Go `libc` translation overhead and d
 
 | Capability | WAL | Multiwriter (`vfs=multiwriter`) | HC-Tree (`hctree=1`) |
 |---|---|---|---|
-| **Build / Platform Support** | All platforms (`CGO_ENABLED=0` & `1`) | `CGO_ENABLED=0` on `linux/amd64/arm64`, `darwin/amd64/arm64` & `windows/amd64/arm64` only | Linux & macOS (`CGO_ENABLED=0` & `1`; POSIX only) |
+| **Build / Platform Support** | All platforms (`CGO_ENABLED=0` & `1`) | `CGO_ENABLED=1` (Linux, macOS, Windows, BSD) & `CGO_ENABLED=0` (`linux`, `darwin`, `windows` on `amd64`/`arm64`) | Linux & macOS (`CGO_ENABLED=0` & `1`; POSIX only) |
 | **Concurrent Writers** | No (serialized write lock) | Yes (page-level MVCC + row rebase) | Yes (row & key-range MVCC) |
 | **Crash / Power-Loss Recovery** | Yes (`-wal` replay) | Yes (`-mw` log replay; `_sync=FULL` group commit) | **No** (unclean OS/process crash can corrupt local DB) |
 | **Database Download** (`GET /download`, `GET /databases/{id}`) | Yes | Yes (must run on a non-writing connection) | Yes (exports standard SQLite DB via `VACUUM INTO`) |
@@ -317,7 +330,8 @@ Compiling with `CGO_ENABLED=1` removes pure-Go `libc` translation overhead and d
 - **Local filesystem required**: WAL shared-memory (`-shm`) requires a local filesystem supporting POSIX/Windows file locking and `mmap` (do not place databases on NFS/SMB).
 
 #### 2. Multiwriter Limitations
-- **Pure-Go `linux (amd64/arm64)`, `darwin (amd64/arm64)` & `windows (amd64/arm64)` only**: The bundled `sqlite-hctree-multiwriter/ccgo` VFS is compiled only when `CGO_ENABLED=0`. `CGO_ENABLED=1` builds (including the official Docker image) builds fail with `no such vfs: multiwriter` (and `--extensions` loads extensions *after* `sqlite3_open_v2`, so it cannot bootstrap `vfs=multiwriter` on initial open).
+- **32-bit Pure-Go targets unsupported**: `CGO_ENABLED=1` builds (including the official Docker image) bundle `sqlite-hctree-multiwriter/cgo`, and `CGO_ENABLED=0` builds bundle `sqlite-hctree-multiwriter/ccgo` on `linux`, `darwin`, and `windows` (`amd64`/`arm64`). Pure-Go `386` builds do not include the `multiwriter` VFS.
+- **OS-thread contention when oversubscribed under `_sync=NORMAL` in CGO**: In `CGO_ENABLED=1` builds (`MW_ADMIT=0`), each active CGo writer runs on an OS thread; when concurrent un-paced writers on disjoint pages significantly exceed CPU hardware threads under `_sync=NORMAL`, lock contention lowers throughput compared to `w <= CPU threads`, `_sync=FULL` group commit, `mw_rebase=1` shared-page batching, or Pure-Go (`CGO_ENABLED=0`).
 - **Requires `--async-replication` or 2PC for cluster replication**: Using default synchronous commit-hook replication with `vfs=multiwriter` can publish changesets for transactions that subsequently fail page validation with `SQLITE_BUSY_SNAPSHOT`.
 - **`mw_rebase=1` only applies to write-only point statements**: Transactions that run `SELECT`/`WITH`/`VALUES`, table scans, joins, subqueries, triggers, virtual tables, DDL, `AUTOINCREMENT`, `REPLACE`, rolled-back savepoints, or modify the same row twice cannot be rebased and fall back to page-level validation and full transaction retry.
 - **2-second DDL pause under concurrent writes**: Any DDL statement (`CREATE`, `ALTER`, `DROP`, including HA's one-time lazy `ha_outbox` creation on first replicated write) waits up to `2s` for active write transactions on other connections to finish.
