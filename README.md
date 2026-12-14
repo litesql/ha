@@ -227,7 +227,7 @@ CGO_ENABLED=1 go build -o ha .
 ha -n node1 \
   --async-replication \
   --concurrent-queries 64 \
-  --db-params "hctree=1&_txlock=concurrent&_timeout=5000" \
+  --db-params "hctree=1&_sync=NORMAL&_stmt_cache_size=128&_cache_size=-65536&_mutex=no" \
   "file:db1/app.db"
 ```
 

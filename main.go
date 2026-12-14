@@ -105,6 +105,7 @@ var (
 	natsStoreDir *string
 	natsConfig   *string
 
+	disableReplication *bool
 	asyncReplication   *bool
 	replicationStream  *string
 	replicationTimeout *time.Duration
@@ -142,6 +143,7 @@ func main() {
 	fromLatestSnapshot = flagSet.BoolLong("from-latest-snapshot", "Load the latest database snapshot from NATS JetStream Object Store at startup if available")
 	snapshotInterval = flagSet.DurationLong("snapshot-interval", 0, "Interval for automatic snapshots to NATS JetStream Object Store (0 disables)")
 	disableDDLSync = flagSet.BoolLong("disable-ddl-sync", "Disable publishing DDL commands")
+	disableReplication = flagSet.BoolLong("disable-replication", "Disable replication")
 
 	natsLogs = flagSet.BoolLong("nats-logs", "Enable logging for the embedded NATS server")
 	natsPort = flagSet.IntLong("nats-port", 4222, "Embedded NATS server port (0 disables embedded NATS)")
@@ -438,6 +440,10 @@ func run() error {
 		default:
 			return fmt.Errorf("invalid --conflict-resolution. Use lww or column:<column>")
 		}
+	}
+
+	if *disableReplication {
+		opts = append(opts, ha.WithReplicationPublisher(ha.NewNoopPublisher()), ha.WithReplicationSubscriber(ha.NewNoopSubscriber()))
 	}
 
 	if *asyncReplication {
