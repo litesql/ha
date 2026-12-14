@@ -2,8 +2,6 @@ module github.com/litesql/ha
 
 go 1.27.0
 
-replace github.com/litesql/go-ha => ../go-ha
-
 require (
 	connectrpc.com/connect/v2 v2.2.0
 	connectrpc.com/otelconnect v0.12.1
