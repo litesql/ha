@@ -2,6 +2,8 @@ module github.com/litesql/ha
 
 go 1.27.0
 
+replace github.com/litesql/go-ha => ../go-ha
+
 require (
 	connectrpc.com/connect/v2 v2.2.0
 	connectrpc.com/otelconnect v0.12.1
@@ -12,7 +14,7 @@ require (
 	github.com/jeroenrinzema/psql-wire v0.20.0
 	github.com/knz/bubbline v0.0.0-20251201090646-433e881e9884
 	github.com/litesql/debezium-sink v0.0.3
-	github.com/litesql/go-ha v0.19.0
+	github.com/litesql/go-ha v0.19.1
 	github.com/litesql/go-sqlite-hctree-ha v0.19.0
 	github.com/litesql/go-sqlite3-hctree v0.0.2
 	github.com/litesql/go-sqlite3-hctree-ha v0.19.0
