@@ -138,6 +138,7 @@ func init() {
 		"WithNatsOptions":                  reflect.ValueOf(ha.WithNatsOptions),
 		"WithNodeTieBreakerColumn":         reflect.ValueOf(ha.WithNodeTieBreakerColumn),
 		"WithOpenTelemetry":                reflect.ValueOf(ha.WithOpenTelemetry),
+		"WithOutboxBatchSize":              reflect.ValueOf(ha.WithOutboxBatchSize),
 		"WithProxiedDB":                    reflect.ValueOf(ha.WithProxiedDB),
 		"WithProxiedPositionProvider":      reflect.ValueOf(ha.WithProxiedPositionProvider),
 		"WithPublisherTimeout":             reflect.ValueOf(ha.WithPublisherTimeout),
