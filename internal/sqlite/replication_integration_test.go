@@ -302,17 +302,20 @@ func TestReplicationSucceedsForTransactionalBatch(t *testing.T) {
 	if _, err := leader.ExecContext(ctx, "CREATE TABLE events (id INTEGER PRIMARY KEY, value TEXT)"); err != nil {
 		t.Fatalf("create table on leader: %v", err)
 	}
-	if _, err := leader.ExecContext(ctx, "BEGIN"); err != nil {
-		t.Fatalf("begin tx: %v", err)
+
+	leaderTx, err := leader.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin transaction on leader: %v", err)
 	}
-	if _, err := leader.ExecContext(ctx, "INSERT INTO events(value) VALUES ('one')"); err != nil {
-		t.Fatalf("insert first row: %v", err)
+	defer leaderTx.Rollback()
+	if _, err := leaderTx.ExecContext(ctx, "INSERT INTO events(value) VALUES ('one')"); err != nil {
+		t.Fatalf("insert first row in tx: %v", err)
 	}
-	if _, err := leader.ExecContext(ctx, "INSERT INTO events(value) VALUES ('two')"); err != nil {
-		t.Fatalf("insert second row: %v", err)
+	if _, err := leaderTx.ExecContext(ctx, "INSERT INTO events(value) VALUES ('two')"); err != nil {
+		t.Fatalf("insert second row in tx: %v", err)
 	}
-	if _, err := leader.ExecContext(ctx, "COMMIT"); err != nil {
-		t.Fatalf("commit tx: %v", err)
+	if err := leaderTx.Commit(); err != nil {
+		t.Fatalf("commit transaction on leader: %v", err)
 	}
 
 	if err := Load(ctx, "file:/replication_txn_follower.db?vfs=memdb", LoadConfig{MemDB: true, MaxConns: 5, Options: followerOpts}); err != nil {
@@ -556,4 +559,3 @@ func TestHCTreeSnapshotAndRestoreFromLatestSnapshot(t *testing.T) {
 	waitForNamedValue(t, follower, "SELECT item FROM orders WHERE id = 1", "pre-snap-1")
 	waitForNamedValue(t, follower, "SELECT item FROM orders WHERE id = 8", "post-snap-8")
 }
-
