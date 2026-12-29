@@ -356,21 +356,21 @@ func parseFn(createDatabaseOptions sqlite.LoadConfig) wire.ParseFn {
 				if err := begin(ctxHandler, db); err != nil {
 					return err
 				}
-				return writer.Empty()
+				return writer.Complete("BEGIN")
 			})), nil
 		case stmt.Commit():
 			return wire.Prepared(wire.NewStatement(func(ctxHandler context.Context, writer wire.DataWriter, parameters []wire.Parameter) error {
 				if err := commit(ctxHandler); err != nil {
 					return err
 				}
-				return writer.Empty()
+				return writer.Complete("COMMIT")
 			})), nil
 		case stmt.Rollback():
 			return wire.Prepared(wire.NewStatement(func(ctxHandler context.Context, writer wire.DataWriter, parameters []wire.Parameter) error {
 				if err := rollback(ctxHandler); err != nil {
 					return err
 				}
-				return writer.Empty()
+				return writer.Complete("ROLLBACK")
 			})), nil
 		}
 		return handler(ctx, stmt, db)
